@@ -15,6 +15,30 @@ adds:
 - Read-only connection to a `--system` instance for ordinary users (see
   [ctl.md](ctl.md)).
 
+## Graceful Termination
+
+Graceful termination of a subprocess (`term`) is not implemented on Windows yet
+(it is currently a no-op). When stopping a service, if the main process is still
+running after `ExecStop`, pm-sysd-w waits until `TimeoutStopSec` expires and
+only then forces termination. So for a service without `ExecStop`, `stop` always
+waits for `TimeoutStopSec` (90 seconds by default).
+
+To avoid the wait, use `pm-sysd-ctl kill` to force-stop immediately (see
+[ctl.md](ctl.md)).
+
+## Process Scope on Stop
+
+Stopping a service only terminates the processes started directly (the main
+process plus `ExecStop` / `ExecReload` processes), not the child processes those
+processes spawn themselves. systemd by default (`KillMode=control-group`)
+terminates the whole cgroup; this initial version has no equivalent.
+
+- A service that spawns child processes should clean them up in `ExecStop`;
+  otherwise they are left behind as orphans after the stop.
+
+- There is no `KillMode` config yet, and no Windows Job Object is used to manage
+  the process tree.
+
 ## Limitations on Windows Shutdown / Logoff
 
 Because of Windows limitations, on Windows shutdown or user logoff pm-sysd-w

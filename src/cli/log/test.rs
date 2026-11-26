@@ -12,6 +12,21 @@ fn parse_args_default() {
     let a = parse_args(&s(&[])).unwrap();
     assert_eq!(a.instance, None);
     assert!(a.unit.is_none());
+    assert!(!a.clean);
+    assert!(!a.query);
+}
+
+#[test]
+fn parse_args_clean() {
+    let a = parse_args(&s(&["--clean"])).unwrap();
+    assert!(a.clean);
+    assert!(a.unit.is_none());
+}
+
+#[test]
+fn parse_args_clean_rejects_unit() {
+    assert!(parse_args(&s(&["--clean", "-u", "a.service"])).is_err());
+    assert!(parse_args(&s(&["--unit=a.service", "--clean"])).is_err());
 }
 
 #[test]
@@ -98,6 +113,22 @@ fn parse_args_unknown() {
 fn parse_args_instance_conflict() {
     assert!(parse_args(&s(&["--system", "--user"])).is_err());
     assert!(parse_args(&s(&["--system", "-M", "dev"])).is_err());
+}
+
+#[test]
+fn parse_args_query() {
+    let a = parse_args(&s(&["--query"])).unwrap();
+    assert!(a.query);
+    assert_eq!(a.instance, None);
+    assert!(a.unit.is_none());
+    assert!(!a.clean);
+}
+
+#[test]
+fn parse_args_query_rejects_other_args() {
+    assert!(parse_args(&s(&["--query", "--system"])).is_err());
+    assert!(parse_args(&s(&["--query", "-u", "a.service"])).is_err());
+    assert!(parse_args(&s(&["--query", "--clean"])).is_err());
 }
 
 #[test]

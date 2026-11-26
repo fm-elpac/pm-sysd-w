@@ -14,7 +14,7 @@ pub fn adjust_console() {
     if unsafe { GetConsoleWindow() }.is_invalid() {
         return;
     }
-    // 若控制台只挂载了本进程 (即系统自动创建), 断开该控制台
+    // 若控制台只挂载了本进程 (即系统自动创建), 断开此控制台
     let mut pids = [0u32; 2];
     let n = unsafe { GetConsoleProcessList(&mut pids) };
     if n == 1 {

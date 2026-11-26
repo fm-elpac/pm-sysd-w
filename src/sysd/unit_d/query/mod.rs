@@ -13,8 +13,8 @@ use tokio::sync::oneshot;
 use crate::{
     conf::{Unit, UnitType},
     jsonl::{
-        SdRes, SdResPage, SdResServiceStatus, SdResUnitS, SdResUnitState, SdResUnitStatus,
-        SdResWhoami, encode_frame,
+        SdRes, SdResErr, SdResPage, SdResServiceStatus, SdResUnitS, SdResUnitState,
+        SdResUnitStatus, SdResWhoami, encode_frame,
     },
     sysd::{
         send_reply,
@@ -118,8 +118,9 @@ async fn query_states(
     let (reply, rx) = oneshot::channel();
     sd.send(ServiceDM::QueryStates { names, reply })
         .await
-        .map_err(|_| "ServiceD stopped".to_string())?;
-    rx.await.map_err(|_| "ServiceD stopped".to_string())
+        .map_err(|_| t!("sysd.service_d_stopped").to_string())?;
+    rx.await
+        .map_err(|_| t!("sysd.service_d_stopped").to_string())
 }
 
 /// 查询 active / sub 状态
@@ -130,8 +131,9 @@ async fn query_state(sd: &ServiceD, name: &str) -> Result<(UnitSta, ServiceSta),
         reply,
     })
     .await
-    .map_err(|_| "ServiceD stopped".to_string())?;
-    rx.await.map_err(|_| "ServiceD stopped".to_string())
+    .map_err(|_| t!("sysd.service_d_stopped").to_string())?;
+    rx.await
+        .map_err(|_| t!("sysd.service_d_stopped").to_string())
 }
 
 /// 查询详细状态
@@ -142,8 +144,9 @@ async fn query_status(sd: &ServiceD, name: &str) -> Result<ServiceStatusInfo, St
         reply,
     })
     .await
-    .map_err(|_| "ServiceD stopped".to_string())?;
-    rx.await.map_err(|_| "ServiceD stopped".to_string())
+    .map_err(|_| t!("sysd.service_d_stopped").to_string())?;
+    rx.await
+        .map_err(|_| t!("sysd.service_d_stopped").to_string())
 }
 
 /// 查询全部运行中 service 的旧配置 (按名称排序)
@@ -151,8 +154,9 @@ async fn query_running_units(sd: &ServiceD) -> Result<Vec<(String, Unit)>, Strin
     let (reply, rx) = oneshot::channel();
     sd.send(ServiceDM::QueryRunningUnits { reply })
         .await
-        .map_err(|_| "ServiceD stopped".to_string())?;
-    rx.await.map_err(|_| "ServiceD stopped".to_string())
+        .map_err(|_| t!("sysd.service_d_stopped").to_string())?;
+    rx.await
+        .map_err(|_| t!("sysd.service_d_stopped").to_string())
 }
 
 /// 查询运行中 service 的旧配置
@@ -163,8 +167,9 @@ async fn query_running_unit(sd: &ServiceD, name: &str) -> Result<Option<Unit>, S
         reply,
     })
     .await
-    .map_err(|_| "ServiceD stopped".to_string())?;
-    rx.await.map_err(|_| "ServiceD stopped".to_string())
+    .map_err(|_| t!("sysd.service_d_stopped").to_string())?;
+    rx.await
+        .map_err(|_| t!("sysd.service_d_stopped").to_string())
 }
 
 /// list-units: 组合 UnitS 快照、ServiceD 运行状态, 以及从新配置中移除但仍在运行的
@@ -199,7 +204,7 @@ async fn list_units(
     let known: HashSet<String> = entries.iter().map(|e| e.name.clone()).collect();
     let running = match query_running_units(sd).await {
         Ok(v) => v,
-        Err(e) => return SdRes::Err(e),
+        Err(e) => return SdRes::Err(SdResErr::M(e)),
     };
     for (name, unit) in running {
         if known.contains(&name) {
@@ -225,7 +230,7 @@ async fn list_units(
     let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
     let states = match query_states(sd, names).await {
         Ok(s) => s,
-        Err(e) => return SdRes::Err(e),
+        Err(e) => return SdRes::Err(SdResErr::M(e)),
     };
     let mut state_map: HashMap<String, (UnitSta, ServiceSta)> = states
         .into_iter()
@@ -280,7 +285,7 @@ async fn list_units(
         });
         let line = match encode_frame(&resp) {
             Ok(line) => line,
-            Err(e) => return SdRes::Err(e.to_string()),
+            Err(e) => return SdRes::Err(SdResErr::M(e.to_string())),
         };
         if units.len() <= 1 || line.len() <= ipc_m_byte {
             return resp;
@@ -297,7 +302,7 @@ async fn unit_state(name: &str, info: Option<UnitInfo>, sd: &ServiceD) -> SdRes 
             Ok(Some(c)) => {
                 let (active, sub) = match query_state(sd, name).await {
                     Ok(s) => s,
-                    Err(e) => return SdRes::Err(e),
+                    Err(e) => return SdRes::Err(SdResErr::M(e)),
                 };
                 SdRes::UnitState(Some(SdResUnitState {
                     name: c.name,
@@ -321,7 +326,7 @@ async fn unit_state(name: &str, info: Option<UnitInfo>, sd: &ServiceD) -> SdRes 
                     enable: EnableSta::Masked,
                 }))
             }
-            Err(e) => SdRes::Err(e),
+            Err(e) => SdRes::Err(SdResErr::M(e)),
         };
     }
 
@@ -338,13 +343,13 @@ async fn unit_state(name: &str, info: Option<UnitInfo>, sd: &ServiceD) -> SdRes 
                 EnableSta::Static,
             ),
             Ok(None) => return SdRes::UnitState(None),
-            Err(e) => return SdRes::Err(e),
+            Err(e) => return SdRes::Err(SdResErr::M(e)),
         },
     };
 
     let (active, sub) = match query_state(sd, name).await {
         Ok(s) => s,
-        Err(e) => return SdRes::Err(e),
+        Err(e) => return SdRes::Err(SdResErr::M(e)),
     };
 
     SdRes::UnitState(Some(SdResUnitState {
@@ -366,7 +371,7 @@ async fn status(name: &str, info: Option<UnitInfo>, sd: &ServiceD) -> SdRes {
             Ok(Some(c)) => {
                 let st = match query_status(sd, name).await {
                     Ok(s) => s,
-                    Err(e) => return SdRes::Err(e),
+                    Err(e) => return SdRes::Err(SdResErr::M(e)),
                 };
                 SdRes::Status(SdResUnitStatus {
                     name: c.name,
@@ -400,7 +405,7 @@ async fn status(name: &str, info: Option<UnitInfo>, sd: &ServiceD) -> SdRes {
                     }),
                 })
             }
-            Err(e) => SdRes::Err(e),
+            Err(e) => SdRes::Err(SdResErr::M(e)),
         };
     }
 
@@ -408,14 +413,14 @@ async fn status(name: &str, info: Option<UnitInfo>, sd: &ServiceD) -> SdRes {
         Some(i) => (i.name, i.description, i.load, i.enable),
         None => match query_running_unit(sd, name).await {
             Ok(Some(c)) => (c.name, c.description, LoadSta::Loaded, EnableSta::Static),
-            Ok(None) => return SdRes::Err(format!("Unit {} not found.", name)),
-            Err(e) => return SdRes::Err(e),
+            Ok(None) => return SdRes::Err(SdResErr::UnitNotFound(name.to_string())),
+            Err(e) => return SdRes::Err(SdResErr::M(e)),
         },
     };
 
     let st = match query_status(sd, name).await {
         Ok(s) => s,
-        Err(e) => return SdRes::Err(e),
+        Err(e) => return SdRes::Err(SdResErr::M(e)),
     };
 
     SdRes::Status(SdResUnitStatus {
@@ -434,22 +439,18 @@ async fn status(name: &str, info: Option<UnitInfo>, sd: &ServiceD) -> SdRes {
     })
 }
 
-/// whoami: 按 pid 反查运行中 service 名称.
+/// whoami: 按 pid 反查运行中 service 名称
 async fn whoami(pid: u32, sd: &ServiceD) -> SdRes {
     let (reply, rx) = oneshot::channel();
     if sd.send(ServiceDM::QueryPid { pid, reply }).await.is_err() {
-        return SdRes::Err("ServiceD stopped".to_string());
+        return SdRes::Err(SdResErr::M(t!("sysd.service_d_stopped").to_string()));
     }
     match rx.await {
-        Ok(Some(name)) => SdRes::Whoami(SdResWhoami {
-            service: Some(name),
-            init: None,
-        }),
-        Ok(None) => SdRes::Err(format!(
-            "PID {} does not belong to any running service.",
-            pid
+        Ok(Some(name)) => SdRes::Whoami(SdResWhoami::Service(name)),
+        Ok(None) => SdRes::Err(SdResErr::M(
+            t!("sysd.pid_not_in_service", pid = pid).to_string(),
         )),
-        Err(_) => SdRes::Err("ServiceD stopped".to_string()),
+        Err(_) => SdRes::Err(SdResErr::M(t!("sysd.service_d_stopped").to_string())),
     }
 }
 

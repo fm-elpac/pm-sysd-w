@@ -18,7 +18,7 @@ use log::trace;
 
 use crate::{
     conf::Unit,
-    jsonl::{SdReqUnitOp, SdRes},
+    jsonl::{SdReqUnitOp, SdRes, SdResErr},
     logd::{instant_iso, now_millis},
     sysd::{SysdError, service_s::ServiceStatus},
 };
@@ -127,7 +127,7 @@ impl Sm {
     fn handle_service_terminated(&mut self, name: String, status: ServiceStatus) -> Vec<SmOutput> {
         self.active.remove(&name);
         self.last.insert(name.clone(), status);
-        // 正常停止 / 成功退出时, 清空该 unit 的启动限流计数.
+        // 正常停止 / 成功退出时, 清空此 unit 的启动限流计数.
         if !status.failed {
             self.start_attempts.remove(&name);
         }
@@ -164,7 +164,7 @@ impl Sm {
     /// 处理一条单个 unit 操作
     fn handle_unit(&mut self, cmd: ServiceCmdUnit) -> Vec<SmOutput> {
         if self.stopping {
-            return vec![res_err("service-d exiting")];
+            return vec![res_err(t!("sysd.service_d_exiting").to_string())];
         }
         let ServiceCmdUnit { name, conf, op } = cmd;
         match op {
@@ -179,7 +179,7 @@ impl Sm {
             }
             SdReqUnitOp::TryReloadOrRestart => self.handle_try_reload_or_restart(name),
             SdReqUnitOp::ResetFailed => self.handle_reset_failed(name, conf),
-            _ => vec![res_err("unsupported operation")],
+            _ => vec![res_err(t!("sysd.unsupported_operation").to_string())],
         }
     }
 
@@ -187,7 +187,7 @@ impl Sm {
     fn handle_start_many(&mut self, services: Vec<(String, Unit)>) -> Vec<SmOutput> {
         if self.stopping {
             return vec![SmOutput::ReplyResult(Err(SysdError::Failed(
-                "service-d exiting".to_string(),
+                t!("sysd.service_d_exiting").to_string(),
             )))];
         }
         let mut actions = Vec::new();
@@ -214,7 +214,7 @@ impl Sm {
     fn handle_exit(&mut self) -> Vec<SmOutput> {
         if self.stopping {
             return vec![SmOutput::ReplyResult(Err(SysdError::Failed(
-                "service-d exiting".to_string(),
+                t!("sysd.service_d_exiting").to_string(),
             )))];
         }
         self.stopping = true;
@@ -251,12 +251,14 @@ impl Sm {
                             since: Some(now_millis()),
                         },
                     );
-                    return vec![res_err(format!("Unit {} start-limit-hit.", name))];
+                    return vec![res_err(
+                        t!("sysd.unit_start_limit_hit", name = name).to_string(),
+                    )];
                 }
                 self.record_start_attempt(&name, &c);
                 vec![SmOutput::StartService { name, conf: c }]
             }
-            None => vec![res_err(not_found(&name))],
+            None => vec![res_not_found(&name)],
         }
     }
 
@@ -268,7 +270,7 @@ impl Sm {
         if self.last.contains_key(&name) || conf.is_some() {
             return vec![SmOutput::Reply(SdRes::Ok(None))];
         }
-        vec![res_err(not_found(&name))]
+        vec![res_not_found(&name)]
     }
 
     /// try-restart: 仅 active 时转发, 否则 no-op
@@ -293,9 +295,11 @@ impl Sm {
             }];
         }
         if conf.is_none() {
-            return vec![res_err(not_found(&name))];
+            return vec![res_not_found(&name)];
         }
-        vec![res_err(format!("Unit {} is not running.", name))]
+        vec![res_err(
+            t!("sysd.unit_is_not_running", name = name).to_string(),
+        )]
     }
 
     /// try-reload-or-restart: 仅 active 时转发, 否则 no-op
@@ -317,7 +321,7 @@ impl Sm {
             && !self.active.contains_key(&name)
             && !self.last.contains_key(&name)
         {
-            return vec![res_err(not_found(&name))];
+            return vec![res_not_found(&name)];
         }
 
         if name.is_empty() {
@@ -344,12 +348,12 @@ impl Sm {
 
 /// 构造错误响应动作
 fn res_err(msg: impl Into<String>) -> SmOutput {
-    SmOutput::Reply(SdRes::Err(msg.into()))
+    SmOutput::Reply(SdRes::Err(SdResErr::M(msg.into())))
 }
 
-/// unit 未找到的错误消息
-fn not_found(name: &str) -> String {
-    format!("Unit {} not found.", name)
+/// 构造 unit 未找到的错误响应动作
+fn res_not_found(name: &str) -> SmOutput {
+    SmOutput::Reply(SdRes::Err(SdResErr::UnitNotFound(name.to_string())))
 }
 
 #[cfg(test)]

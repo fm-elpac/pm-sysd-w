@@ -3,27 +3,31 @@
 //! [`ServiceS`] 是外部句柄 (MPSC 发送端), 外部消息 [`ServiceSM`] 以内部消息 [`M::M`]
 //! 包装进入 actor.
 //!
-//! 子进程创建/退出 / Exec* 完成 / 定时器到期等后台任务通过
-//! [`M::Spawned`] / [`M::SpawnFailed`] / [`M::ChildExited`] / [`M::ExecStopDone`] /
-//! [`M::ReloadDone`] / [`M::RestartTimer`] / [`M::StartTimeout`] 等内部事件回报.
+//! SubProc 的启动 / 退出事件通过 [`M::SubProc`] 回报, 启动失败通过
+//! [`M::SubProcSpawnFailed`] 回报.
+//!
+//! 重启 / 启动超时 / 停止超时定时器统一通过 [`M::Timer`] 回报.
 //!
 //! 外部消息与内部事件统一交给 [`Sm`] 状态机决策, actor 只逐条执行状态机输出的
 //! [`SmOutput`] 动作, 不包含业务逻辑, 也不反复喂给状态机.
 //!
-//! 进程启动 / 停止 / Exec* 均为异步: actor 只发起请求并立即返回主循环, 结果通过内部
-//! 事件回传, 因此 ExecStart 执行期间主循环不会被阻塞.
+//! actor 持有本 service 的所有运行中 SubProc (`sp: HashMap<String, SubProc>`),
+//! 名称由状态机决定 (`start.0` / `stop.0` / `reload.0` 等).
 //!
-//! ServiceS 不自行退出: 状态机需要退出时输出 [`SmOutput::RequestExit`], actor 通过
-//! 持有的 [`ServiceD`] 发送退出请求, 待 ServiceD 回发 [`ServiceSM::Exit`] 后退出.
+//! ServiceS 不自行退出: 状态机需要退出时输出 [`SmOutput::RequestExit`], actor
+//! 通过持有的 [`ServiceD`] 发送退出请求, 待 ServiceD 回发 [`ServiceSM::Exit`] 后退出.
 
-use std::fmt;
+use std::{collections::HashMap, fmt, sync::Arc};
 
 use log::{debug, error, trace};
-use tokio::sync::{mpsc, oneshot};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 
 use crate::{
     conf::Unit,
-    logd::Logd,
+    logd::{LogSrc, LogUnitSender},
     sysd::{
         send_reply,
         service_d::{MS, ServiceD},
@@ -32,8 +36,8 @@ use crate::{
 };
 
 use super::{
-    proc,
-    sm::{ServiceStatusInfo, Sm, SmInput, SmOutput},
+    proc::{SpawnSpec, SubProc, SubProcMI, SubProcMO, SubProcName},
+    sm::{ServiceStatusInfo, Sm, SmInput, SmOutput, TimerKind},
 };
 
 mod m;
@@ -52,12 +56,22 @@ impl ServiceS {
     /// 启动一个 ServiceS, 返回句柄.
     ///
     /// `sd` 为 ServiceD 句柄, 供 ServiceS 发送退出请求.
-    pub fn spawn(conf: Unit, logd: Logd, sd: ServiceD, channel_capacity_n: usize) -> Self {
+    pub async fn spawn(
+        conf: Unit,
+        sender: LogUnitSender,
+        sd: ServiceD,
+        channel_capacity_n: usize,
+    ) -> Self {
         let name = conf.name.clone();
+        let log_src = Arc::new(sender.src("ServiceS").await);
         let (tx, rx) = mpsc::channel(channel_capacity_n);
         let self_tx = tx.clone();
 
-        tokio::spawn(async move { Actor::new(rx, self_tx, conf, logd, sd).run().await });
+        tokio::spawn(async move {
+            Actor::new(rx, self_tx, conf, sender, log_src, sd)
+                .run()
+                .await
+        });
 
         Self { tx, name }
     }
@@ -89,18 +103,18 @@ pub struct Actor {
     rx: mpsc::Receiver<M>,
     /// 消息发送端 (供后台任务回报内部事件)
     tx: mpsc::Sender<M>,
-    /// service 配置快照 (供进程 IO 使用, 与状态机各自持有)
-    conf: Unit,
-    /// Logd 句柄
-    logd: Logd,
+    /// unit 名称 (用于日志与退出请求)
+    name: String,
+    /// 当前 unit 的日志入口 (供创建 LogProc)
+    sender: LogUnitSender,
+    /// 当前 unit 的管理日志写入句柄 (src = "ServiceS")
+    log_src: Arc<LogSrc>,
     /// ServiceD 句柄 (用于发送退出请求)
     sd: ServiceD,
-    /// 子进程控制通道 (请求终止)
-    kill_tx: Option<mpsc::Sender<proc::WatcherCmd>>,
-    /// 重启定时器 (可取消)
-    restart_timer: Option<tokio::task::JoinHandle<()>>,
-    /// 启动超时定时器 (可取消)
-    start_timer: Option<tokio::task::JoinHandle<()>>,
+    /// 本 service 的所有运行中 SubProc
+    sp: HashMap<SubProcName, SubProc>,
+    /// 定时器句柄 (按类别取消或替换)
+    timers: HashMap<TimerKind, JoinHandle<()>>,
     /// 等待异步完成的命令回执 (同一时刻最多一个)
     pending_cmd: Option<CmdReply>,
     /// 退出标记: 收到 [`ServiceSM::Exit`] 后主循环退出
@@ -113,21 +127,23 @@ impl Actor {
         rx: mpsc::Receiver<M>,
         tx: mpsc::Sender<M>,
         conf: Unit,
-        logd: Logd,
+        sender: LogUnitSender,
+        log_src: Arc<LogSrc>,
         sd: ServiceD,
     ) -> Self {
         trace!("{} new", conf.name);
 
+        let name = conf.name.clone();
         Self {
-            sm: Sm::new(conf.clone()),
+            sm: Sm::new(conf),
             rx,
             tx,
-            conf,
-            logd,
+            name,
+            sender,
+            log_src,
             sd,
-            kill_tx: None,
-            restart_timer: None,
-            start_timer: None,
+            sp: HashMap::new(),
+            timers: HashMap::new(),
             pending_cmd: None,
             exit: false,
         }
@@ -142,66 +158,46 @@ impl Actor {
 
             match m {
                 M::M(ServiceSM::Cmd(op, reply)) => {
-                    let (s1, a) = self.sm.t(SmInput::Cmd(op));
-                    self.sm = s1;
-                    // 同步完成的命令直接回复, 异步命令挂起回执
-                    if a.iter().any(|a| matches!(a, SmOutput::ReplyCmd(_))) {
-                        self.exec_actions(a, Some(ReplyCmd::Cmd(reply))).await;
-                    } else {
-                        self.pending_cmd = Some(reply);
-                        self.exec_actions(a, None).await;
-                    }
+                    let actions = self.sm.t(SmInput::Cmd(op));
+                    // 同步完成的命令直接回复, 异步命令在动作执行完后挂起回执
+                    self.exec_actions_cmd(actions, reply).await;
                 }
                 M::M(ServiceSM::QueryState(reply)) => {
-                    let (s1, a) = self.sm.t(SmInput::QueryState);
-                    self.sm = s1;
-                    self.exec_actions(a, Some(ReplyCmd::State(reply))).await;
+                    let actions = self.sm.t(SmInput::QueryState);
+                    self.exec_actions_state(actions, reply).await;
                 }
                 M::M(ServiceSM::QueryStatus(reply)) => {
-                    let (s1, a) = self.sm.t(SmInput::QueryStatus);
-                    self.sm = s1;
-                    self.exec_actions(a, Some(ReplyCmd::Status(reply))).await;
+                    let actions = self.sm.t(SmInput::QueryStatus);
+                    self.exec_actions_status(actions, reply).await;
                 }
                 M::M(ServiceSM::Exit) => {
                     self.exit = true;
                 }
-                M::Spawned { pid } => {
-                    let (s1, a) = self.sm.t(SmInput::Spawned { pid });
-                    self.sm = s1;
-                    self.exec_actions(a, None).await;
+                M::SubProc(mo) => {
+                    self.log_subproc(&mo).await;
+                    if !matches!(mo, SubProcMO::Started(_)) {
+                        self.sp.remove(&mo.info().name);
+                    }
+                    let actions = self.sm.t(SmInput::SubProc(mo));
+                    self.exec_actions(actions).await;
                 }
-                M::SpawnFailed(e) => {
-                    let (s1, a) = self.sm.t(SmInput::SpawnFailed(e));
-                    self.sm = s1;
-                    self.exec_actions(a, None).await;
+                M::SubProcSpawnFailed { name, err } => {
+                    error!(
+                        "{}",
+                        t!(
+                            "sysd.subproc_spawn_failed",
+                            name = self.name(),
+                            sub = name,
+                            err = err
+                        )
+                    );
+                    let actions = self.sm.t(SmInput::SubProcSpawnFailed { name, err });
+                    self.exec_actions(actions).await;
                 }
-                M::ChildExited(info) => {
-                    self.kill_tx = None;
-                    let (s1, a) = self.sm.t(SmInput::ChildExited(info));
-                    self.sm = s1;
-                    self.exec_actions(a, None).await;
-                }
-                M::ExecStopDone => {
-                    let (s1, a) = self.sm.t(SmInput::ExecStopDone);
-                    self.sm = s1;
-                    self.exec_actions(a, None).await;
-                }
-                M::ReloadDone(result) => {
-                    let (s1, a) = self.sm.t(SmInput::ReloadDone(result));
-                    self.sm = s1;
-                    self.exec_actions(a, None).await;
-                }
-                M::RestartTimer => {
-                    self.restart_timer = None;
-                    let (s1, a) = self.sm.t(SmInput::RestartTimer);
-                    self.sm = s1;
-                    self.exec_actions(a, None).await;
-                }
-                M::StartTimeout => {
-                    self.start_timer = None;
-                    let (s1, a) = self.sm.t(SmInput::StartTimeout);
-                    self.sm = s1;
-                    self.exec_actions(a, None).await;
+                M::Timer(kind) => {
+                    self.timers.remove(&kind);
+                    let actions = self.sm.t(SmInput::Timer(kind));
+                    self.exec_actions(actions).await;
                 }
             }
 
@@ -213,230 +209,298 @@ impl Actor {
         trace!("{} exit", self.name());
     }
 
-    /// 逐条执行状态机输出的动作.
+    /// 逐条执行状态机输出的动作 (Cmd 命令路径).
     ///
-    /// `reply` 用于查询类回执; `SmOutput::ReplyCmd` 优先使用传入的 Cmd 回执, 否则
-    /// 使用挂起的 [`Actor::pending_cmd`].
-    async fn exec_actions(&mut self, actions: Vec<SmOutput>, reply: Option<ReplyCmd>) {
-        let mut reply = reply;
+    /// 先执行不依赖回执的动作 (见 [`Self::exec_action`]), 再处理回执.
+    /// `SmOutput::ReplyCmd` 回复当前命令, `SmOutput::ReplyOp` 回复当前或之前挂起的
+    /// 命令, `SmOutput::ReplyPending` 回复被中断的旧命令. `SmOutput::DeferCmd`
+    /// 将当前命令挂起到 [`Actor::pending_cmd`].
+    async fn exec_actions_cmd(&mut self, actions: Vec<SmOutput>, reply: CmdReply) {
+        let mut reply = Some(reply);
 
         for a in actions {
+            let Some(a) = self.exec_action(a).await else {
+                continue;
+            };
             match a {
-                SmOutput::ReplyCmd(result) => match reply.take() {
-                    Some(ReplyCmd::Cmd(t)) => send_reply(t, result),
-                    Some(_) => unreachable!("ReplyCmd requires Cmd reply"),
-                    None => {
-                        let t = self
+                SmOutput::ReplyCmd(result) => {
+                    send_reply(reply.take().unwrap(), result);
+                }
+                SmOutput::ReplyOp(result) => {
+                    let t = match reply.take() {
+                        Some(t) => t,
+                        None => self
                             .pending_cmd
                             .take()
-                            .expect("ReplyCmd without pending Cmd");
-                        send_reply(t, result);
-                    }
-                },
-                SmOutput::ReplyState(state) => {
-                    let Some(ReplyCmd::State(t)) = reply.take() else {
-                        unreachable!("ReplyState requires state reply");
+                            .expect("ReplyOp without current or pending Cmd"),
                     };
-                    send_reply(t, state);
+                    send_reply(t, result);
                 }
-                SmOutput::ReplyStatus(status) => {
-                    let Some(ReplyCmd::Status(t)) = reply.take() else {
-                        unreachable!("ReplyStatus requires status reply");
-                    };
-                    send_reply(t, status);
+                SmOutput::ReplyPending(result) => {
+                    let t = self
+                        .pending_cmd
+                        .take()
+                        .expect("ReplyPending without pending Cmd");
+                    send_reply(t, result);
                 }
-                SmOutput::SpawnChild => {
-                    self.spawn_child().await;
+                SmOutput::DeferCmd => {
+                    let t = reply.take().unwrap();
+                    assert!(
+                        self.pending_cmd.is_none(),
+                        "at most one command can be pending"
+                    );
+                    self.pending_cmd = Some(t);
                 }
-                SmOutput::KillChild => {
-                    self.kill_child().await;
-                }
-                SmOutput::RunExecStop => {
-                    self.run_exec_stop();
-                }
-                SmOutput::RunExecReload => {
-                    self.run_exec_reload();
-                }
-                SmOutput::ScheduleRestart { secs } => {
-                    self.schedule_restart(secs);
-                }
-                SmOutput::CancelRestart => {
-                    self.cancel_restart();
-                }
-                SmOutput::ScheduleStartTimeout { secs } => {
-                    self.schedule_start_timeout(secs);
-                }
-                SmOutput::CancelStartTimeout => {
-                    self.cancel_start_timeout();
-                }
-                SmOutput::RequestExit { status } => {
-                    debug!("service `{}` terminated", self.name());
-
-                    if self
-                        .sd
-                        .send_s(MS::ExitRequest {
-                            name: self.name().to_string(),
-                            status,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        error!(
-                            "service `{}` exit request failed (ServiceD stopped)",
-                            self.name()
-                        );
-                    }
-                }
+                _ => unreachable!("unexpected ServiceS action for Cmd reply"),
             }
+        }
+
+        if reply.is_some() {
+            unreachable!("message reply was not used");
+        }
+    }
+
+    /// 逐条执行状态机输出的动作 (QueryState 路径, 回执为 active / sub 状态)
+    async fn exec_actions_state(
+        &mut self,
+        actions: Vec<SmOutput>,
+        reply: oneshot::Sender<(UnitSta, ServiceSta)>,
+    ) {
+        let mut reply = Some(reply);
+
+        for a in actions {
+            let Some(a) = self.exec_action(a).await else {
+                continue;
+            };
+            match a {
+                SmOutput::ReplyState(state) => {
+                    send_reply(reply.take().unwrap(), state);
+                }
+                _ => unreachable!("unexpected ServiceS action for state reply"),
+            }
+        }
+
+        if reply.is_some() {
+            unreachable!("message reply was not used");
+        }
+    }
+
+    /// 逐条执行状态机输出的动作 (QueryStatus 路径, 回执为详细状态)
+    async fn exec_actions_status(
+        &mut self,
+        actions: Vec<SmOutput>,
+        reply: oneshot::Sender<ServiceStatusInfo>,
+    ) {
+        let mut reply = Some(reply);
+
+        for a in actions {
+            let Some(a) = self.exec_action(a).await else {
+                continue;
+            };
+            match a {
+                SmOutput::ReplyStatus(status) => {
+                    send_reply(reply.take().unwrap(), status);
+                }
+                _ => unreachable!("unexpected ServiceS action for status reply"),
+            }
+        }
+
+        if reply.is_some() {
+            unreachable!("message reply was not used");
+        }
+    }
+
+    /// 逐条执行状态机输出的动作 (内部事件路径, 无当前回执).
+    ///
+    /// SubProc 事件与定时器到期可能完成之前挂起的命令, 通过 [`Actor::pending_cmd`]
+    /// 回复 (见 [`SmOutput::ReplyOp`] / [`SmOutput::ReplyPending`]).
+    async fn exec_actions(&mut self, actions: Vec<SmOutput>) {
+        for a in actions {
+            let Some(a) = self.exec_action(a).await else {
+                continue;
+            };
+            match a {
+                SmOutput::ReplyOp(result) => {
+                    let t = self
+                        .pending_cmd
+                        .take()
+                        .expect("ReplyOp without pending Cmd");
+                    send_reply(t, result);
+                }
+                SmOutput::ReplyPending(result) => {
+                    let t = self
+                        .pending_cmd
+                        .take()
+                        .expect("ReplyPending without pending Cmd");
+                    send_reply(t, result);
+                }
+                _ => unreachable!("unexpected ServiceS action without reply"),
+            }
+        }
+    }
+
+    /// 执行一个不依赖回执类型的动作.
+    ///
+    /// 支持则执行并返回 `None`. 不支持则原样返回, 由调用方处理.
+    async fn exec_action(&mut self, a: SmOutput) -> Option<SmOutput> {
+        match a {
+            SmOutput::SpawnSubProc(spec) => {
+                self.spawn_subproc(spec).await;
+                None
+            }
+            SmOutput::SubProc { name, cmd } => {
+                self.control_subproc(name, cmd).await;
+                None
+            }
+            SmOutput::ScheduleTimer { kind, secs } => {
+                self.schedule_timer(kind, secs);
+                None
+            }
+            SmOutput::CancelTimer(kind) => {
+                self.cancel_timer(kind);
+                None
+            }
+            SmOutput::RequestExit { status } => {
+                debug!("service `{}` terminated", self.name());
+
+                if self
+                    .sd
+                    .send_s(MS::ExitRequest {
+                        name: self.name().to_string(),
+                        status,
+                    })
+                    .await
+                    .is_err()
+                {
+                    error!("{}", t!("sysd.exit_request_failed", name = self.name()));
+                }
+                None
+            }
+            o => Some(o),
         }
     }
 
     /// unit 名称
     fn name(&self) -> &str {
-        &self.conf.name
+        &self.name
     }
 
-    /// 启动子进程, 并启动退出监视 (事件驱动)
-    async fn spawn_child(&mut self) {
-        match proc::spawn_child(&self.conf, &self.logd) {
-            Ok(child) => {
-                let pid = child.id();
-                let (kill_tx, kill_rx) = mpsc::channel(1);
-                // 先回报 Spawned 再启动 watcher, 保证 Spawned 先于 ChildExited 入队.
-                if self.tx.send(M::Spawned { pid }).await.is_err() {
-                    error!(
-                        "service `{}` spawn report failed (ServiceS stopped)",
-                        self.name()
-                    );
+    /// 记录 SubProc 事件日志
+    async fn log_subproc(&self, mo: &SubProcMO) {
+        match mo {
+            SubProcMO::Started(info) => {
+                self.log_src
+                    .info(&t!(
+                        "sysd.subproc_started",
+                        name = info.name,
+                        pid = info.pid.unwrap_or(0)
+                    ))
+                    .await;
+            }
+            SubProcMO::Exited(info) => {
+                let code = match info.exit_code {
+                    Some(c) => c.to_string(),
+                    None => "-".to_string(),
+                };
+                if info.success {
+                    self.log_src
+                        .info(&t!("sysd.subproc_exited", name = info.name, code = code))
+                        .await;
+                } else {
+                    self.log_src
+                        .error(&t!(
+                            "sysd.subproc_exited_failed",
+                            name = info.name,
+                            code = code
+                        ))
+                        .await;
                 }
-                proc::spawn_watcher(child, self.tx.clone(), kill_rx);
-                self.kill_tx = Some(kill_tx);
-                debug!("service `{}` spawned child (pid {:?})", self.name(), pid);
+            }
+            SubProcMO::WaitFailed { info, err } => {
+                self.log_src
+                    .error(&t!("sysd.subproc_wait_failed", name = info.name, err = err))
+                    .await;
+            }
+        }
+    }
+
+    /// 启动一个 SubProc.
+    ///
+    /// 新 SubProc 由监视任务上报 [`SubProcMO::Started`], 成功后插入 [`Actor::sp`].
+    async fn spawn_subproc(&mut self, spec: SpawnSpec) {
+        let name = spec.name.clone();
+        let sender = self.sender.clone();
+        let tx = self.tx.clone();
+
+        let r = SubProc::spawn(spec, &sender, tx, M::SubProc).await;
+
+        match r {
+            Ok(sp) => {
+                debug!(
+                    "service `{}` spawned subproc `{}` (pid {:?})",
+                    self.name(),
+                    sp.name(),
+                    sp.pid()
+                );
+                self.sp.insert(name, sp);
             }
             Err(e) => {
-                if self.tx.send(M::SpawnFailed(e)).await.is_err() {
-                    error!(
-                        "service `{}` spawn fail report failed (ServiceS stopped)",
-                        self.name()
-                    );
+                if self
+                    .tx
+                    .send(M::SubProcSpawnFailed { name, err: e })
+                    .await
+                    .is_err()
+                {
+                    error!("{}", t!("sysd.subproc_event_closed", name = self.name()));
                 }
             }
         }
     }
 
-    /// 请求终止子进程 (退出结果由 watcher 通过内部事件回报)
-    async fn kill_child(&mut self) {
-        let Some(kill_tx) = self.kill_tx.take() else {
-            error!("service `{}` kill child: no child running", self.name());
+    /// 向 SubProc 下发控制命令
+    async fn control_subproc(&mut self, name: SubProcName, cmd: SubProcMI) {
+        let Some(sp) = self.sp.get(&name) else {
+            error!(
+                "{}",
+                t!("sysd.subproc_missing", name = self.name(), sub = name)
+            );
             return;
         };
-        if kill_tx.send(proc::WatcherCmd::Kill).await.is_err() {
-            error!("service `{}` kill child: watcher stopped", self.name());
+        let r = match cmd {
+            SubProcMI::Term => sp.term().await,
+            SubProcMI::Kill => sp.kill().await,
+        };
+        if let Err(e) = r {
+            error!(
+                "{}",
+                t!(
+                    "sysd.subproc_control_failed",
+                    name = self.name(),
+                    sub = name,
+                    err = e
+                )
+            );
         }
     }
 
-    /// 执行 ExecStop (失败 / 超时仅记录日志, 不中断停止流程)
-    fn run_exec_stop(&self) {
-        // TODO: sysd 暂只支持一个 ExecStop, 多行语法只取第一行.
-        let Some(cmd) = self.conf.service.exec_stop.first().cloned() else {
-            error!("service `{}` ExecStop command missing", self.name());
-            return;
-        };
-        let conf = self.conf.clone();
-        let logd = self.logd.clone();
-        let name = self.name().to_string();
-        let secs = conf.service.timeout_stop_sec;
-        let tx = self.tx.clone();
-
-        tokio::spawn(async move {
-            let fut = proc::run_exec(&cmd, &conf, &name, &logd);
-            if secs == 0 {
-                if let Err(e) = fut.await {
-                    error!("service `{}` ExecStop: {}", name, e);
-                }
-            } else {
-                match tokio::time::timeout(std::time::Duration::from_secs(secs as u64), fut).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => error!("service `{}` ExecStop: {}", name, e),
-                    Err(_) => error!("service `{}` ExecStop timed out after {}s", name, secs),
-                }
-            }
-            if tx.send(M::ExecStopDone).await.is_err() {
-                error!(
-                    "service `{}` ExecStop done report failed (ServiceS stopped)",
-                    name
-                );
-            }
-        });
-    }
-
-    /// 执行 ExecReload (结果通过内部事件回报)
-    fn run_exec_reload(&self) {
-        // TODO: sysd 暂只支持一个 ExecReload, 多行语法只取第一行.
-        let Some(cmd) = self.conf.service.exec_reload.first().cloned() else {
-            error!("service `{}` ExecReload command missing", self.name());
-            return;
-        };
-        let conf = self.conf.clone();
-        let logd = self.logd.clone();
-        let name = self.name().to_string();
-        let tx = self.tx.clone();
-
-        tokio::spawn(async move {
-            let result = proc::run_exec(&cmd, &conf, &name, &logd).await;
-            if tx.send(M::ReloadDone(result)).await.is_err() {
-                error!(
-                    "service `{}` ExecReload done report failed (ServiceS stopped)",
-                    name
-                );
-            }
-        });
-    }
-
-    /// 安排定时重启
-    fn schedule_restart(&mut self, secs: u32) {
-        self.cancel_restart();
+    /// 安排定时器, 同时取消同类别的旧定时器
+    fn schedule_timer(&mut self, kind: TimerKind, secs: u32) {
+        self.cancel_timer(kind);
         let tx = self.tx.clone();
         let name = self.name().to_string();
+        debug!("service `{}` schedule {:?} in {}s", self.name(), kind, secs);
         let handle = tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(secs as u64)).await;
-            if tx.send(M::RestartTimer).await.is_err() {
-                debug!("service `{}` restart timer: ServiceS stopped", name);
+            if tx.send(M::Timer(kind)).await.is_err() {
+                debug!("service `{}` timer: ServiceS stopped", name);
             }
         });
-        self.restart_timer = Some(handle);
-        debug!("service `{}` schedule restart in {}s", self.name(), secs);
+        self.timers.insert(kind, handle);
     }
 
-    /// 取消定时重启
-    fn cancel_restart(&mut self) {
-        if let Some(h) = self.restart_timer.take() {
-            h.abort();
-        }
-    }
-
-    /// 安排启动超时 (仅 Type=oneshot)
-    fn schedule_start_timeout(&mut self, secs: u32) {
-        self.cancel_start_timeout();
-        let tx = self.tx.clone();
-        let name = self.name().to_string();
-        let handle = tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(secs as u64)).await;
-            if tx.send(M::StartTimeout).await.is_err() {
-                debug!("service `{}` start timeout: ServiceS stopped", name);
-            }
-        });
-        self.start_timer = Some(handle);
-        debug!(
-            "service `{}` schedule start timeout in {}s",
-            self.name(),
-            secs
-        );
-    }
-
-    /// 取消启动超时
-    fn cancel_start_timeout(&mut self) {
-        if let Some(h) = self.start_timer.take() {
+    /// 取消定时器
+    fn cancel_timer(&mut self, kind: TimerKind) {
+        if let Some(h) = self.timers.remove(&kind) {
             h.abort();
         }
     }
@@ -446,13 +510,6 @@ impl fmt::Debug for Actor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ServiceSActor")
     }
-}
-
-/// 查询类命令回执 (Cmd 回执由 [`Actor::pending_cmd`] 单独保存)
-enum ReplyCmd {
-    Cmd(CmdReply),
-    State(oneshot::Sender<(UnitSta, ServiceSta)>),
-    Status(oneshot::Sender<ServiceStatusInfo>),
 }
 
 #[cfg(test)]

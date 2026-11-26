@@ -1,8 +1,8 @@
-//! 子进程 管理: 启动 / 停止 / 读取 stdout / stderr.
+//! subprocess 管理: 启动 / 停止 / 读取 stdout / stderr.
 
 use std::{path::Path, process::Stdio};
 
-use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 #[cfg(windows)]
 use crate::p_w as p;
@@ -18,7 +18,7 @@ pub struct SpawnOptions {
     pub create_no_window: bool,
 }
 
-/// 子进程封装.
+/// subprocess 封装.
 ///
 /// stdout / stderr 以管道形式接管 (供上层读取并写入日志).
 pub struct NativeProc {
@@ -34,12 +34,13 @@ impl NativeProc {
         opts: SpawnOptions,
     ) -> Result<Self, PaError> {
         if argv.is_empty() {
-            return Err(PaError::Process("spawn: empty command".into()));
+            return Err(PaError::Process(t!("pa.spawn_empty").to_string()));
         }
 
         let mut c = Command::new(&argv[0]);
         c.args(&argv[1..]);
 
+        c.stdin(Stdio::piped());
         c.stdout(Stdio::piped());
         c.stderr(Stdio::piped());
 
@@ -52,7 +53,7 @@ impl NativeProc {
 
         #[cfg(windows)]
         p::spawn_flags(&mut c, opts);
-        // Linux 不使用 opts (仅 Windows 用), 标记为已用避免 unused 警告.
+        // Linux 不使用 opts (仅 Windows 用), 标记为已用避免 unused 警告
         #[cfg(target_os = "linux")]
         let _ = opts;
 
@@ -61,16 +62,39 @@ impl NativeProc {
 
         let child = c
             .spawn()
-            .map_err(|e| PaError::Process(format!("spawn `{}`: {}", argv[0], e)))?;
+            .map_err(|e| PaError::Process(t!("pa.spawn", name = argv[0], err = e).to_string()))?;
         Ok(Self { child })
     }
 
-    /// 子进程 pid
+    /// 进程 pid
     pub fn id(&self) -> Option<u32> {
         self.child.id()
     }
 
-    /// 终止子进程
+    /// 优雅终止进程.
+    ///
+    /// Linux: 发送 SIGTERM. Windows: 暂为空操作 (TODO: 尚未实现).
+    pub fn term(&mut self) -> Result<(), PaError> {
+        #[cfg(target_os = "linux")]
+        {
+            // 进程已退出时无需发送信号
+            let Some(pid) = self.child.id() else {
+                return Ok(());
+            };
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid as i32),
+                nix::sys::signal::Signal::SIGTERM,
+            )
+            .map_err(|e| PaError::Process(e.to_string()))
+        }
+        #[cfg(windows)]
+        {
+            // TODO: Windows 优雅终止暂无安全实现, 暂时为空操作
+            Ok(())
+        }
+    }
+
+    /// 强制终止进程
     pub async fn kill(&mut self) -> Result<(), PaError> {
         self.child
             .kill()
@@ -78,7 +102,7 @@ impl NativeProc {
             .map_err(|e| PaError::Process(e.to_string()))
     }
 
-    /// 等待子进程退出
+    /// 等待进程退出
     pub async fn wait(&mut self) -> Result<std::process::ExitStatus, PaError> {
         self.child
             .wait()
@@ -86,11 +110,16 @@ impl NativeProc {
             .map_err(|e| PaError::Process(e.to_string()))
     }
 
-    /// 检查子进程是否已退出 (非阻塞)
+    /// 检查进程是否已退出 (非阻塞)
     pub fn try_wait(&mut self) -> Result<Option<std::process::ExitStatus>, PaError> {
         self.child
             .try_wait()
             .map_err(|e| PaError::Process(e.to_string()))
+    }
+
+    /// 取出 stdin 管道 (仅成功启动后有效)
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
     }
 
     /// 取出 stdout 管道 (仅成功启动后有效)
@@ -103,3 +132,6 @@ impl NativeProc {
         self.child.stderr.take()
     }
 }
+
+#[cfg(test)]
+mod test;

@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use log::error;
 use tokio::{
     net::windows::named_pipe::{ClientOptions, NamedPipeClient, NamedPipeServer},
     time::{Instant, sleep},
@@ -50,25 +51,33 @@ impl Listener {
 
     /// 接受下一个连接
     pub async fn accept(&mut self) -> Result<ServerStream, PwError> {
-        let server = match self.pending.take() {
-            Some(s) => s,
-            None => {
-                return Err(PwError::Ipc("pipe listener exhausted".to_string()));
+        // 先创建替代 server (非 first), 保证连接窗口不中断.
+        // 创建失败时保留原有 server, 监听器仍可继续使用.
+        let next = match create_server(&self.addr, false, self.acl) {
+            Ok(next) => next,
+            Err(e) => {
+                error!(
+                    "{}",
+                    t!("p_w.create_replacement_pipe", name = self.addr, err = e)
+                );
+                return Err(e);
             }
         };
 
-        // 先创建替代 server (非 first), 保证连接窗口不中断
-        match create_server(&self.addr, false, self.acl) {
-            Ok(next) => self.pending = Some(next),
-            Err(e) => {
-                return Err(e);
+        // 取出等待连接的 server, 并放入新创建的替代 server.
+        // 此处 pending 按设计必然存在 (bind 与每次 accept 都保持此不变量).
+        let server = match self.pending.replace(next) {
+            Some(s) => s,
+            None => {
+                // 按设计不可能发生: 到达此处表示代码 BUG.
+                unreachable!("pipe listener exhausted");
             }
-        }
+        };
 
         server
             .connect()
             .await
-            .map_err(|e| PwError::Ipc(format!("pipe connect: {}", e)))?;
+            .map_err(|e| PwError::Ipc(t!("p_w.pipe_connect", err = e).to_string()))?;
         Ok(server)
     }
 }
@@ -91,22 +100,20 @@ pub async fn connect(
             Err(e) => {
                 let code = e.raw_os_error();
                 if code == Some(ERROR_FILE_NOT_FOUND.0 as i32) {
-                    return Err(PwError::NotFound(format!(
-                        "connect pipe `{}`: not found",
-                        pipe_name
-                    )));
+                    return Err(PwError::NotFound(
+                        t!("p_w.connect_pipe_not_found", name = pipe_name).to_string(),
+                    ));
                 }
                 if code == Some(ERROR_ACCESS_DENIED.0 as i32) {
-                    return Err(PwError::Permission(format!(
-                        "connect pipe `{}`: access denied",
-                        pipe_name
-                    )));
+                    return Err(PwError::Permission(
+                        t!("p_w.connect_pipe_denied", name = pipe_name).to_string(),
+                    ));
                 }
                 if Instant::now() >= deadline {
-                    return Err(PwError::Ipc(format!(
-                        "connect pipe `{}`: os error {:?}",
-                        pipe_name, code
-                    )));
+                    return Err(PwError::Ipc(
+                        t!("p_w.connect_pipe_error", name = pipe_name, code = code : {:?})
+                            .to_string(),
+                    ));
                 }
             }
         }

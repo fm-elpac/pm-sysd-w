@@ -7,16 +7,17 @@
 //!
 //! 本模块只包含平台相关代码, 不做抽象/封装.
 
-pub mod acl;
-pub mod acp;
 pub mod console;
-pub mod ipc;
-pub mod proc;
 pub mod service;
-pub mod text;
 
+mod acl;
+mod acp;
 mod error;
+mod ipc;
+mod proc;
+mod text;
 
+pub use acl::PipeAcl;
 pub use error::PwError;
 pub use ipc::{ClientStream, Listener, ServerStream, connect, exists};
 pub use proc::{soft_reboot, spawn_flags};

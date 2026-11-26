@@ -12,9 +12,9 @@
 //!
 //! 自身串行操作 (enable / mask / daemon-reload 等) 由 actor 持有的 FIFO 等候队列
 //! 排队: 状态机输出 [`SmOutput::Wait`] 时入队, 输出 [`SmOutput::Idle`] 后由 actor
-//! 喂入下一条. 转发 ServiceD 的操作不经过该队列.
+//! 喂入下一条. 转发 ServiceD 的操作不经过此队列.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -25,8 +25,10 @@ use crate::conf::limit::SysdLimit;
 
 use crate::{
     db::{DbClient, DbError, UnitState},
-    jsonl::{SdReq, SdRes},
-    logd::Logd,
+    jsonl::{SdReq, SdRes, SdResErr},
+    logd::{
+        LEVEL_DEBUG, LEVEL_ERROR, LEVEL_INFO, LEVEL_WARN, LogD, LogSrc, LogUnit, LogUnitSender,
+    },
     sysd::{
         SysdError,
         reload::{ReloadR, Reloader},
@@ -57,13 +59,13 @@ impl UnitD {
     /// `r` 为已完成的加载结果 (配置与 mask/enable 状态), 直接用于构造初始状态.
     pub fn spawn(
         db: DbClient,
-        logd: Logd,
+        logd: LogD,
         conf_path: String,
         r: ReloadR,
         reloader: Box<dyn Reloader>,
         limit: &SysdLimit,
     ) -> Self {
-        let sd = ServiceD::spawn(logd.clone(), limit.channel_capacity_n);
+        let sd = ServiceD::spawn(limit.channel_capacity_n);
         let reloader = Arc::from(reloader);
 
         let (tx, rx) = mpsc::channel(limit.channel_capacity_n);
@@ -74,6 +76,7 @@ impl UnitD {
             Actor::new(
                 rx, self_tx, logd, db, conf_path, sd, r, reloader, ipc_m_byte,
             )
+            .await
             .run()
             .await;
         });
@@ -106,8 +109,18 @@ pub struct Actor {
     rx: mpsc::Receiver<M>,
     /// 消息发送端 (供自己与后台 task 回报内部事件)
     tx: mpsc::Sender<M>,
-    /// Logd 句柄
-    logd: Logd,
+    /// LogD 句柄 (创建 LogUnit 与自身日志)
+    logd: LogD,
+    /// UnitD 自身日志写入句柄 (unit = None)
+    log_src: LogSrc,
+    /// 各 unit 的日志汇集入口 (由 UnitD 持有)
+    ///
+    /// TODO: 目前的实现, 没有处理 unit 回收. 所以如果通过 daemon-reload
+    /// 在长期运行中, 更换了大量 unit 名称, 那么就会遗留大量无用的 LogUnit.
+    /// 这个问题后面再处理.
+    units: HashMap<String, LogUnit>,
+    /// 各 unit 日志写入句柄 (unit = Some)
+    unit_srcs: HashMap<String, LogSrc>,
     /// 数据库句柄 (用于 enable/mask 持久化)
     db: DbClient,
     /// ServiceD 句柄
@@ -124,10 +137,10 @@ pub struct Actor {
 
 impl Actor {
     /// 创建 actor (并构造初始状态机)
-    fn new(
+    async fn new(
         rx: mpsc::Receiver<M>,
         tx: mpsc::Sender<M>,
-        logd: Logd,
+        logd: LogD,
         db: DbClient,
         conf_path: String,
         sd: ServiceD,
@@ -138,11 +151,15 @@ impl Actor {
         trace!("new");
 
         let ReloadR { conf, me } = r;
+        let log_src = logd.src("UnitD").await;
         Self {
             sm: Sm::new(UnitS::new(conf.units, me), conf_path),
             rx,
             tx,
             logd,
+            log_src,
+            units: HashMap::new(),
+            unit_srcs: HashMap::new(),
             db,
             sd,
             reloader,
@@ -206,7 +223,10 @@ impl Actor {
     /// 退出时拒绝等候队列中尚未处理的操作
     fn reject_wait(&mut self) {
         while let Some((_req, reply)) = self.wait.pop_front() {
-            send_reply(reply, SdRes::Err("unitd exiting".to_string()));
+            send_reply(
+                reply,
+                SdRes::Err(SdResErr::M(t!("sysd.unitd_exiting").to_string())),
+            );
         }
     }
 
@@ -225,7 +245,7 @@ impl Actor {
     }
 
     /// 执行状态机输出的动作列表 (SdReq / reload / WriteDbDone 路径)
-    async fn exec_actions_r(&self, actions: Vec<SmOutput>, reply: oneshot::Sender<SdRes>) {
+    async fn exec_actions_r(&mut self, actions: Vec<SmOutput>, reply: oneshot::Sender<SdRes>) {
         // reply 只能使用一次, 重复使用说明状态机输出有 BUG
         let mut reply = Some(reply);
 
@@ -243,13 +263,14 @@ impl Actor {
                 SmOutput::SendSelf(req) => {
                     let t = reply.take().unwrap();
                     if self.tx.send(M::M(UnitDM::SdReq(req, t))).await.is_err() {
-                        error!("send self command failed (UnitD stopped)");
+                        error!("{}", t!("sysd.send_self_failed"));
                     }
                 }
                 SmOutput::SendService(cmd) => {
                     let t = reply.take().unwrap();
-                    if self.sd.send(ServiceDM::Unit(cmd, t)).await.is_err() {
-                        error!("send unit command to ServiceD failed (ServiceD stopped)");
+                    let log = self.unit_sender(&cmd.name);
+                    if self.sd.send(ServiceDM::Unit(cmd, log, t)).await.is_err() {
+                        error!("{}", t!("sysd.send_unit_command_failed"));
                     }
                 }
                 // 暂不支持 timer
@@ -296,13 +317,17 @@ impl Actor {
                 }
                 SmOutput::SendStartMany(services) => {
                     let t = reply.take().unwrap();
+                    let logs = services
+                        .iter()
+                        .map(|(name, _)| (name.clone(), self.unit_sender(name)))
+                        .collect();
                     if self
                         .sd
-                        .send(ServiceDM::StartMany(services, t))
+                        .send(ServiceDM::StartMany(services, logs, t))
                         .await
                         .is_err()
                     {
-                        error!("send start-many to ServiceD failed (ServiceD stopped)");
+                        error!("{}", t!("sysd.send_start_many_failed"));
                     }
                 }
                 SmOutput::ExitService => {
@@ -320,14 +345,66 @@ impl Actor {
     /// 执行一个不依赖 reply 类型的动作.
     ///
     /// 支持则执行并返回 `None`. 不支持则原样返回, 由调用方处理.
-    async fn exec_action(&self, a: SmOutput) -> Option<SmOutput> {
+    async fn exec_action(&mut self, a: SmOutput) -> Option<SmOutput> {
         match a {
             SmOutput::Log { level, unit, msg } => {
-                self.logd.write_with(level, unit.as_deref(), &msg).unwrap();
+                self.write_log(level, unit, &msg).await;
                 None
             }
             o => Some(o),
         }
+    }
+
+    /// 写一条日志: unit = None 使用 UnitD 自身 src, unit = Some 使用对应 unit src.
+    async fn write_log(&mut self, level: &'static str, unit: Option<String>, msg: &str) {
+        match unit {
+            None => write_src(&self.log_src, level, msg).await,
+            Some(name) => {
+                let src = self.unit_src(&name).await;
+                write_src(src, level, msg).await;
+            }
+        }
+    }
+
+    /// 获取 (或创建) 指定 unit 的日志汇集入口.
+    ///
+    /// 创建的 [`LogUnit`] 保存在 [`Self::units`] 中, 供 UnitD 自己写日志与转发给
+    /// ServiceD 使用.
+    ///
+    /// TODO: 日志限速参数只在 LogUnit 首次创建时生效. daemon-reload 后即使配置
+    /// 修改了 `Service.LogRateLimitIntervalSec` / `Service.LogRateLimitBurst`,
+    /// 已存在的 LogUnit 也不会更新限速. 待 LogUnit 管理问题解决后再处理.
+    fn unit_sender(&mut self, name: &str) -> LogUnitSender {
+        if let Some(unit) = self.units.get(name) {
+            return unit.sender();
+        }
+        let (interval, burst) = self.sm.unit_log_rate_limit(name);
+        let unit = self.logd.spawn_unit(name, interval, burst);
+        let sender = unit.sender();
+        self.units.insert(name.to_string(), unit);
+        sender
+    }
+
+    /// 获取 (或创建) 指定 unit 的日志写入句柄
+    async fn unit_src(&mut self, name: &str) -> &mut LogSrc {
+        if !self.unit_srcs.contains_key(name) {
+            let sender = self.unit_sender(name);
+            let src = sender.src("unitd").await;
+            self.unit_srcs.insert(name.to_string(), src);
+        }
+        self.unit_srcs.get_mut(name).unwrap()
+    }
+}
+
+/// 按 level 写入一条日志 (LogSrc 只公开 debug/info/warn/error 四个入口)
+async fn write_src(src: &LogSrc, level: &str, msg: &str) {
+    match level {
+        LEVEL_INFO => src.info(msg).await,
+        LEVEL_WARN => src.warn(msg).await,
+        LEVEL_ERROR => src.error(msg).await,
+        LEVEL_DEBUG => src.debug(msg).await,
+        //_ => unreachable!(),
+        _ => src.error(msg).await,
     }
 }
 
@@ -353,12 +430,12 @@ fn spawn_reload(
         match reloader.reload(Some(db), &conf_path).await {
             Ok((r, _)) => {
                 if tx.send(M::ReloadOk(r, reply)).await.is_err() {
-                    error!("reload: UnitD stopped");
+                    error!("{}", t!("sysd.reload_unitd_stopped"));
                 }
             }
             Err(e) => {
                 if tx.send(M::ReloadErr(e.to_string(), reply)).await.is_err() {
-                    error!("reload: UnitD stopped");
+                    error!("{}", t!("sysd.reload_unitd_stopped"));
                 }
             }
         }
@@ -382,7 +459,7 @@ fn spawn_write_db(
             .await
             .is_err()
         {
-            error!("send write-db-done to UnitD actor failed (actor stopped)");
+            error!("{}", t!("sysd.send_write_db_done"));
         }
     });
 }
@@ -404,7 +481,7 @@ async fn write_unit(db: &DbClient, w: &WriteUnit) -> Result<(), SysdError> {
 
 /// 请求 ServiceD 停止所有 service, 并仅在收到响应后回报内部事件.
 ///
-/// 该 task 不执行其它退出逻辑; 后续步骤由状态机在收到 [`M::ExitServiceDone`] 时决定.
+/// 此 task 不执行其它退出逻辑; 后续步骤由状态机在收到 [`M::ExitServiceDone`] 时决定.
 fn spawn_exit_wait(
     sd: ServiceD,
     self_tx: mpsc::Sender<M>,
@@ -413,17 +490,17 @@ fn spawn_exit_wait(
     tokio::spawn(async move {
         let (tx, rx) = oneshot::channel();
         if sd.send(ServiceDM::Exit(tx)).await.is_err() {
-            error!("send exit to ServiceD failed (ServiceD stopped)");
+            error!("{}", t!("sysd.send_exit_service_failed"));
         }
         let result = rx
             .await
-            .unwrap_or_else(|_| Err(SysdError::Failed("ServiceD stopped".to_string())));
+            .unwrap_or_else(|_| Err(SysdError::Failed(t!("sysd.service_d_stopped").to_string())));
         if self_tx
             .send(M::ExitServiceDone(result, reply))
             .await
             .is_err()
         {
-            error!("send exit-service-done to UnitD actor failed (actor stopped)");
+            error!("{}", t!("sysd.send_exit_service_done"));
         }
     });
 }

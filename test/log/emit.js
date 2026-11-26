@@ -1,4 +1,4 @@
-// 日志压力测试的子进程脚本 (由 service 的 ExecStart 启动).
+// 日志压力测试的进程脚本 (由 service 的 ExecStart 启动).
 //
 // 用法:
 //   node emit.js full  DURATION_MS LINE_BYTES LABEL MARKER

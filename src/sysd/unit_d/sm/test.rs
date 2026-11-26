@@ -2,7 +2,7 @@
 
 use crate::{
     conf::Conf,
-    jsonl::{SdReq, SdReqUnit, SdReqUnitOp, SdReqUnitd, SdReqUnitdRO, SdRes},
+    jsonl::{SdReq, SdReqUnit, SdReqUnitOp, SdReqUnitd, SdReqUnitdRO, SdRes, SdResErr},
     sysd::{TARGET_DEFAULT, reload::ReloadR},
     sysu::DaemonSta,
 };
@@ -71,7 +71,16 @@ fn async_self_serial_op_completion_emits_idle() {
         conf: Conf {
             units: Vec::new(),
             db_path: String::new(),
+            db_log_path: String::new(),
             db_log_no_index: false,
+            log_file_dir: None,
+            log_file_byte: crate::conf::SYSD_LOG_FILE_BYTE_DEFAULT,
+            log_total_byte: crate::conf::SYSD_LOG_TOTAL_BYTE_DEFAULT,
+            log_clean_interval: crate::conf::SYSD_LOG_CLEAN_M_DEFAULT,
+            log_clean_size_interval: crate::conf::SYSD_LOG_CLEAN_SIZE_S_DEFAULT,
+            log_retention: crate::conf::SYSD_LOG_RETENTION_M_DEFAULT,
+            log_rate_limit_interval_sec: crate::conf::SYSD_LOG_RATE_LIMIT_INTERVAL_S_DEFAULT,
+            log_rate_limit_burst: crate::conf::SYSD_LOG_RATE_LIMIT_BURST_N_DEFAULT,
             warnings: Vec::new(),
         },
         me: UnitSME::default(),
@@ -120,7 +129,7 @@ fn exiting_rejects_self_serial_ops() {
 
     let actions = sm.t(SmInput::SdReq(SdReq::UnitD(SdReqUnitd::DaemonReload)));
     assert!(
-        matches!(&actions[0], SmOutput::Reply(SdRes::Err(m)) if m.contains("exiting")),
+        matches!(&actions[0], SmOutput::Reply(SdRes::Err(SdResErr::M(m))) if m.contains("exiting")),
         "unexpected actions: {:?}",
         actions
     );
@@ -130,7 +139,7 @@ fn exiting_rejects_self_serial_ops() {
         op: SdReqUnitOp::Enable { now: false },
     })));
     assert!(
-        matches!(&actions[0], SmOutput::Reply(SdRes::Err(m)) if m.contains("exiting")),
+        matches!(&actions[0], SmOutput::Reply(SdRes::Err(SdResErr::M(m))) if m.contains("exiting")),
         "unexpected actions: {:?}",
         actions
     );

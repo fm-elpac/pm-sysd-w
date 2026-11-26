@@ -18,7 +18,7 @@ use tokio::runtime::Runtime;
 
 use crate::{
     cli::set_instance,
-    conf::limit::SysdLimit,
+    conf::limit::{EnvSys, SysdLimit},
     pa::{Instance, soft_reboot},
     sysd::{
         init::{Shutdown, run},
@@ -79,7 +79,7 @@ fn run_normal(a: &[String], print_version: fn(), soft_reboot_ok: bool) -> Result
     #[cfg(target_os = "windows")]
     adjust_console();
 
-    let limit = SysdLimit::from_env();
+    let limit = SysdLimit::from_env(&EnvSys);
 
     if a.iter().any(|s| s == "-h" || s == "--help") {
         print_help();
@@ -146,7 +146,8 @@ fn service_body(_stop: &'static StopEvent) -> Result<(), String> {
         .get()
         .expect("print_version must be initialized before service dispatch");
 
-    run_normal(&a, print_version, false).map_err(|code| format!("service run failed: {:?}", code))
+    run_normal(&a, print_version, false)
+        .map_err(|code| t!("cli.init.service_run_failed", code = code : {:?}).to_string())
 }
 
 /// pm-sysd-init --reload 命令行入口.
@@ -155,11 +156,11 @@ fn service_body(_stop: &'static StopEvent) -> Result<(), String> {
 /// 调用 pm-tc 加载配置, 把结果 JSON 写入 stdout 后退出.
 pub fn main_reload(a: &[String]) -> Result<(), ExitCode> {
     if a.len() != 1 || a[0] != "--reload" {
-        eprintln!("pm-sysd-init --reload: no other arguments are allowed");
+        eprintln!("{}", t!("cli.init.reload_args"));
         return Err(ExitCode::FAILURE);
     }
 
-    let limit = SysdLimit::from_env();
+    let limit = SysdLimit::from_env(&EnvSys);
 
     match run_reload(&limit) {
         Ok(()) => Ok(()),
@@ -186,17 +187,19 @@ fn parse_args(a: &[String]) -> Result<Args, InitError> {
             set_instance(&mut instance, Instance::User).map_err(InitError::Msg)?;
         } else if let Some(v) = arg.strip_prefix("--conf=") {
             if v.is_empty() {
-                return Err(InitError::Msg("--conf=PATH: PATH must not be empty".into()));
+                return Err(InitError::Msg(t!("cli.init.conf_empty").to_string()));
             }
             conf = Some(v.to_string());
         } else {
-            return Err(InitError::Msg(format!("unknown argument: {}", arg)));
+            return Err(InitError::Msg(
+                t!("cli.init.unknown_argument", arg = arg).to_string(),
+            ));
         }
     }
 
-    let instance = instance
-        .ok_or_else(|| InitError::Msg("missing --system / --user / --machine=XXX".into()))?;
-    let conf = conf.ok_or_else(|| InitError::Msg("missing --conf=PATH".into()))?;
+    let instance =
+        instance.ok_or_else(|| InitError::Msg(t!("cli.init.missing_instance").to_string()))?;
+    let conf = conf.ok_or_else(|| InitError::Msg(t!("cli.init.missing_conf").to_string()))?;
 
     Ok(Args { instance, conf })
 }
@@ -207,39 +210,21 @@ fn parse_args(a: &[String]) -> Result<Args, InitError> {
 /// 长度: 1..=100.
 fn check_machine(name: &str) -> Result<(), InitError> {
     if name.is_empty() {
-        return Err(InitError::Msg(
-            "--machine=NAME: NAME must not be empty".into(),
-        ));
+        return Err(InitError::Msg(t!("cli.init.machine_empty").to_string()));
     }
     if !name
         .chars()
         .all(|c| matches!(c, '0'..='9' | 'A'..='Z' | 'a'..='z' | '_' | '-'))
     {
-        return Err(InitError::Msg(
-            "--machine=NAME: NAME may contain only [0-9A-Za-z_-]".into(),
-        ));
+        return Err(InitError::Msg(t!("cli.init.machine_chars").to_string()));
     }
     if name.len() > 100 {
-        return Err(InitError::Msg(
-            "--machine=NAME: NAME must be at most 100 characters".into(),
-        ));
+        return Err(InitError::Msg(t!("cli.init.machine_too_long").to_string()));
     }
     Ok(())
 }
 
 /// 打印帮助
 fn print_help() {
-    println!("pm-sysd-init: pm-sysd-w 实例 (类似 PID 1)");
-    println!();
-    println!("用法:");
-    println!("  pm-sysd-init --system --conf=PATH");
-    println!("  pm-sysd-init --user --conf=PATH");
-    println!("  pm-sysd-init --machine=NAME --conf=PATH");
-    println!();
-    println!("选项:");
-    println!("  --system        运行系统级实例");
-    println!("  --user          运行当前用户实例");
-    println!("  --machine=NAME  运行自定义实例 (NAME: [0-9A-Za-z_-], 长度 1..=100)");
-    println!("  --conf=PATH     主配置文件 (pm-tc toml) 路径 (必填)");
-    println!("  -h --help       显示帮助");
+    println!("{}", t!("cli.init.help"));
 }

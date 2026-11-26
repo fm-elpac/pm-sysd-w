@@ -5,12 +5,18 @@
 //! 模仿 systemd 的风格与使用体验, 但只实现其中的一小部分功能 (subset).
 #![deny(unsafe_code)]
 
+#[macro_use]
+extern crate rust_i18n;
+
+i18n!("locales", fallback = "en");
+
 #[cfg(feature = "cli")]
 pub mod cli;
 
 pub mod conf;
 pub mod db;
 pub mod error;
+pub mod i18n;
 pub mod jsonl;
 pub mod logd;
 pub mod pa;

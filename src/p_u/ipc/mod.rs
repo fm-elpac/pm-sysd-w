@@ -29,7 +29,7 @@ impl Listener {
     /// 绑定 UNIX socket. 路径已存在时失败 (实例唯一性检测).
     pub fn bind(path: &str) -> Result<Self, PuError> {
         let inner = UnixListener::bind(path)
-            .map_err(|e| PuError::Ipc(format!("bind `{}`: {}", path, e)))?;
+            .map_err(|e| PuError::Ipc(t!("p_u.bind", path = path, err = e).to_string()))?;
         Ok(Self {
             path: PathBuf::from(path),
             inner,
@@ -49,7 +49,7 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        // 删除 UNIX socket 文件 失败时 无法向上传播 (Drop 无返回值), 尽力而为, 忽略.
+        // 删除 UNIX socket 文件失败时无法向上传播 (Drop 无返回值), 尽力而为, 忽略.
         let _ = fs::remove_file(&self.path);
     }
 }
@@ -62,11 +62,11 @@ pub async fn connect(
 ) -> Result<ClientStream, PuError> {
     UnixStream::connect(path).await.map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
-            PuError::NotFound(format!("connect `{}`: {}", path, e))
+            PuError::NotFound(t!("p_u.connect", path = path, err = e).to_string())
         } else if e.kind() == io::ErrorKind::PermissionDenied {
-            PuError::Permission(format!("connect `{}`: {}", path, e))
+            PuError::Permission(t!("p_u.connect", path = path, err = e).to_string())
         } else {
-            PuError::Ipc(format!("connect `{}`: {}", path, e))
+            PuError::Ipc(t!("p_u.connect", path = path, err = e).to_string())
         }
     })
 }

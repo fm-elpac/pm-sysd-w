@@ -35,14 +35,46 @@ task, 持有内部状态, 单线程接收并处理消息, 组件间通过 MPSC �
 
 使用 pm-tc 的集中式配置 (`[[t.sysd]]`). 配置加载与 mask/enable 状态读取由
 `sysd::reload` 统一处理, 启动加载与 daemon-reload 共用. 配置来源抽象为
-`Reloader` trait, 生产实现 `SelfReloader` 通过 `pm-sysd-init --reload` 子进程
-读取配置, 测试可注入自定义 Reloader 跳过该子进程.
+`Reloader` trait, 生产实现 `SelfReloader` 通过 `pm-sysd-init --reload` 进程
+读取配置, 测试可注入自定义 Reloader 跳过此进程.
 
 ## 事件驱动
 
-service 生命周期为事件驱动: 子进程退出 / 定时器到期等由后台任务发消息, 单个 unit
+service 生命周期为事件驱动: 进程退出 / 定时器到期等由后台任务发消息, 单个 unit
 操作不阻塞主循环. 运行中的 service 在启动时快照配置, daemon-reload
 后仍使用旧配置.
+
+## SubProc
+
+一个 service 的生命周期中可能依次运行多个 subprocess. actor 统一持有运行中的
+SubProc, 状态机只保存 SubProcInfo (不涉及 IO). `ExecStart` / `ExecStop` /
+`ExecReload` 的多行语法按顺序执行, 命令依次命名为 `start.N` / `stop.N` /
+`reload.N`. 阶段超时 (`TimeoutStartSec` / `TimeoutStopSec`) 由状态机与 actor
+统一控制, SubProc 自身不处理超时.
+
+## 退出时的命令竞态
+
+ServiceS 是临时 actor, 输出 `RequestExit` 后等待 ServiceD 回收,
+期间不再接受有副作用的命令 (`exiting` 标志): 停止类命令直接返回成功,
+其它命令返回错误, 客户端重试即可 (会创建新的 ServiceS). 这与 systemd 不同,
+systemd 的 unit 常驻, 不存在这个窗口.
+
+自然退出触发的停止阶段期间同样拒绝 start / restart / reload, `stop` / `kill`
+则接管当前停止流程.
+
+## 命令并发与优先级
+
+单个 service 同一时刻最多执行一个命令. 状态机用 `op` 记录正在执行的命令.
+已接受的命令等待操作完成后回复.
+
+- 重复命令或低优先级命令立即返回错误, 不排队.
+
+- 更高优先级命令会立即中断当前命令, 被中断的命令返回错误.
+
+- 优先级 (从低到高): start / reload < restart < stop < kill.
+
+例如: 启动尚未完成时, stop 可以中断启动并正常停止, kill 可以立即强制终止.
+正在停止时, start 等低优先级命令直接返回错误.
 
 ## 优雅退出与 soft-reboot
 

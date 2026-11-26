@@ -13,18 +13,7 @@ pm_tc = 1
 
 - 支持 pm-tc 的 `[[include]]` 功能, 可以将主配置文件拆成多个 toml 文件, 并引用.
 
-- `[env]` 段 (可选) 用于 pm-sysd-w 自身配置:
-
-| 字段                   | 类型   | 必填 | 默认              | 说明                                          |
-| ---------------------- | ------ | ---- | ----------------- | --------------------------------------------- |
-| `SYSD_DB`              | 字符串 | 否   | `pm_sysd_w_v1.db` | 本地数据库路径 (相对路径相对于主配置文件目录) |
-| `SYSD_DB_LOG_NO_INDEX` | bool   | 否   | `0`               | 日志表不创建索引, 仅允许 `0` / `1`            |
-
-- `SYSD_DB` 仅启动时读取, daemon-reload 不更换.
-
-- `SYSD_DB_LOG_NO_INDEX` 只接受 `0` 或 `1`, 缺省 `0`. 设为 `1`
-  时新建数据库的日志表不创建索引, 适合大量小日志的纯追加写入,
-  不考虑日志查询性能. 该选项仅影响新建数据库, 已存在的数据库不改变.
+- `[env]` 段 (可选) 用于 pm-sysd-w 自身配置, 详见下文 `[env]` 章节.
 
 ## unit (service)
 
@@ -47,19 +36,25 @@ pm_tc = 1
 
 ### `env:Service.*`
 
-| 字段                           | 类型     | 必填 | 默认      | 说明                                                  |
-| ------------------------------ | -------- | ---- | --------- | ----------------------------------------------------- |
-| `env:Service.Type`             | 枚举     | 否   | `simple`  | 启动类型, 取值见下                                    |
-| `env:Service.RemainAfterExit`  | bool     | 否   | `no`      | 进程退出后是否仍视为 active                           |
-| `env:Service.ExecStart`        | 字符串   | 否   | -         | 启动命令 (程序路径 + 参数). 支持 `多行语法`.          |
-| `env:Service.ExecStop`         | 字符串   | 否   | -         | 停止命令. 支持 `多行语法`.                            |
-| `env:Service.ExecReload`       | 字符串   | 否   | -         | reload 命令. 支持 `多行语法`.                         |
-| `env:Service.Restart`          | 枚举     | 否   | `no`      | 重启策略, 取值见下                                    |
-| `env:Service.RestartSec`       | 非负整数 | 否   | `1`       | 重启前等待时间 (秒), 仅 Restart != no 时有效          |
-| `env:Service.TimeoutStartSec`  | 非负整数 | 否   | `90`      | 启动超时 (秒), 仅 `Type=oneshot` 有效, `0` 表示不超时 |
-| `env:Service.TimeoutStopSec`   | 非负整数 | 否   | `90`      | 停止超时 (秒), `0` 表示不超时                         |
-| `env:Service.WorkingDirectory` | 字符串   | 否   | 继承 init | 工作目录                                              |
-| `env:Service.Environment`      | 字符串   | 否   | -         | 环境变量, `NAME=VALUE`. 支持 `多行语法`.              |
+| 字段                                  | 类型     | 必填 | 默认       | 说明                                         |
+| ------------------------------------- | -------- | ---- | ---------- | -------------------------------------------- |
+| `env:Service.Type`                    | 枚举     | 否   | `simple`   | 启动类型, 取值见下                           |
+| `env:Service.RemainAfterExit`         | bool     | 否   | `no`       | 进程退出后是否仍视为 active                  |
+| `env:Service.ExecStart`               | 字符串   | 否   | -          | 启动命令 (程序路径 + 参数). 支持 `多行语法`. |
+| `env:Service.ExecStop`                | 字符串   | 否   | -          | 停止命令. 支持 `多行语法`.                   |
+| `env:Service.ExecReload`              | 字符串   | 否   | -          | reload 命令. 支持 `多行语法`.                |
+| `env:Service.Restart`                 | 枚举     | 否   | `no`       | 重启策略, 取值见下                           |
+| `env:Service.RestartSec`              | 非负整数 | 否   | `1`        | 重启前等待时间 (秒), 仅 Restart != no 时有效 |
+| `env:Service.TimeoutStartSec`         | 非负整数 | 否   | `90`       | 启动 / reload 阶段超时 (秒), `0` 表示不超时  |
+| `env:Service.TimeoutStopSec`          | 非负整数 | 否   | `90`       | 停止阶段超时 (秒), `0` 表示不超时            |
+| `env:Service.WorkingDirectory`        | 字符串   | 否   | 继承 init  | 工作目录                                     |
+| `env:Service.Environment`             | 字符串   | 否   | -          | 环境变量, `NAME=VALUE`. 支持 `多行语法`.     |
+| `env:Service.LogRateLimitIntervalSec` | 非负整数 | 否   | `[env]` 值 | 日志限流时间窗口 (秒), `0` 表示不限速        |
+| `env:Service.LogRateLimitBurst`       | 非负整数 | 否   | `[env]` 值 | 日志限流次数, `0` 表示不限速                 |
+
+- `Service.LogRateLimitIntervalSec` / `Service.LogRateLimitBurst` 为此 unit
+  的日志限流配置, 未指定时取 `[env]` 中的全局默认值. 任一为 `0` 表示此 unit
+  不限速.
 
 `Type` 取值:
 
@@ -90,8 +85,12 @@ pm_tc = 1
 - 若 `Type=simple`, 则 `ExecStart` 必填. 因为 `simple`
   的语义就是一直运行某个东西, 所以需要有东西来运行.
 
+- 多条 `ExecStart` 只允许 `Type=oneshot`.
+
 - 若 `ExecStart` 为空, 必须同时使用 `RemainAfterExit=yes`, 此时, 此 service
   启动时立即成功. 因为, 如果 `RemainAfterExit=no`, 就相当于什么都不做.
+
+- `Type=oneshot` 不允许 `Restart=always`, `Restart=on-failure` 允许.
 
 #### `Environment` 取值
 
@@ -118,9 +117,6 @@ pm_tc = 1
 仅 Windows 有效, Linux 忽略.
 
 ## 多行语法
-
-> conf 模块已实现多行语法的解析/检查. 当前 sysd 运行时暂只使用第一条 `ExecStart`
-> / `ExecStop` / `ExecReload` 命令.
 
 因为 toml 不支持重复 key, 所以为了支持类似 systemd unit 文件中, 连续写多个
 (多行) `ExecStart=` 或 `Environment=` 的功能, 引入此 `多行语法`.
@@ -151,7 +147,7 @@ pm_tc = 1
   `.2` 这样的后缀. 100 条以内时, 使用 `.01`, `.02` 这样的后缀.
 
 注意: 不支持 `env:Service.ExecStart.` 这样的写法 (报错),
-因为此时后缀仍然是空字符串. 这种情况应该使用 `env:Service.ExecStart` 这种写法.
+因为此时后缀仍然是空字符串. 这种情况应使用 `env:Service.ExecStart` 这种写法.
 
 ## 内置 target
 
@@ -182,6 +178,64 @@ pm_tc = 1
 
 - pm-tc 加载配置必须在 2 秒以内完成, 否则报错. 这是为了避免类似死循环 (卡死)
   的指数爆炸式计算.
+
+## `[env]` (自身配置)
+
+`[env]` 段 (可选) 用于 pm-sysd-w 自身配置:
+
+| 字段                             | 类型     | 必填 | 默认                  | 说明                                                 |
+| -------------------------------- | -------- | ---- | --------------------- | ---------------------------------------------------- |
+| `SYSD_DB`                        | 字符串   | 否   | `pm_sysd_w_v1.db`     | 主数据库路径 (相对路径相对于主配置文件目录)          |
+| `SYSD_DB_LOG`                    | 字符串   | 否   | `pm_sysd_w_v1.log.db` | 日志数据库路径 (相对路径相对于主配置文件目录)        |
+| `SYSD_DB_LOG_NO_INDEX`           | bool     | 否   | `0`                   | 日志表不创建索引, 仅允许 `0` / `1`                   |
+| `SYSD_LOG_FILE_DIR`              | 字符串   | 否   | 未设置                | 日志文件目录, 设置后禁用日志数据库                   |
+| `SYSD_LOG_FILE_BYTE`             | 非负整数 | 否   | `104857600` (100MB)   | 单个日志文件最大大小 (字节), 最大 `4294967296` (4GB) |
+| `SYSD_LOG_TOTAL_BYTE`            | 非负整数 | 否   | `2147483648` (2GB)    | 存储的日志数据总大小 (字节), 最小 `4194304` (4MB)    |
+| `SYSD_LOG_CLEAN_M`               | 非负整数 | 否   | `60` (60 分钟)        | 日志自动清理间隔 (分钟)                              |
+| `SYSD_LOG_CLEAN_SIZE_S`          | 非负整数 | 否   | `600` (10 分钟)       | 日志数据大小检查间隔 (秒)                            |
+| `SYSD_LOG_RETENTION_M`           | 非负整数 | 否   | `4320` (72 小时)      | 日志保留时长 (分钟)                                  |
+| `SYSD_LOG_RATE_LIMIT_INTERVAL_S` | 非负整数 | 否   | `30` (秒)             | 日志限流时间窗口 (秒), `0` 表示不限速                |
+| `SYSD_LOG_RATE_LIMIT_BURST_N`    | 非负整数 | 否   | `10000`               | 日志限流次数, `0` 表示不限速                         |
+
+- `SYSD_DB` 与 `SYSD_DB_LOG` 仅启动时读取, daemon-reload 不更换.
+
+- `SYSD_DB` 与 `SYSD_DB_LOG` 不能指定同一个文件, 否则报错.
+
+- `SYSD_DB_LOG_NO_INDEX` 只接受 `0` 或 `1`, 缺省 `0`. 设为 `1`
+  时新建日志数据库的日志表不创建索引, 适合大量小日志的纯追加写入,
+  不考虑日志查询性能. 此选项仅影响新建日志数据库, 已存在的日志数据库不改变.
+
+- `SYSD_LOG_FILE_DIR` 设置后使用日志文件模式, 不再使用日志数据库.
+  日志数据写入此目录下的多个 `ULID.log` JSONL 文件.
+  相对路径相对于主配置文件目录.
+
+  不同的 pm-sysd-init 实例不能使用相同的日志文件目录, 必须分开, 否则日志查询会出
+  BUG.
+
+- `SYSD_LOG_FILE_BYTE` 只在日志文件模式下生效, 限制单个 `ULID.log` 文件的大小.
+  单个文件写入将超过此值时自动换新文件. 最大允许 4GB, 超出报错.
+
+- `SYSD_LOG_TOTAL_BYTE` 限制存储的日志数据总大小. 日志清理时,
+  除了按保留时长清理旧数据外, 还会检查总大小, 超限时优先删除更旧的数据. 最小允许
+  4MB, 小于报错.
+
+- `SYSD_LOG_CLEAN_M` 与 `SYSD_LOG_RETENTION_M` 的单位是分钟. `SYSD_LOG_CLEAN_M`
+  为固定周期自动清理的间隔, `SYSD_LOG_RETENTION_M` 为日志保留时长.
+
+- `SYSD_LOG_CLEAN_SIZE_S` 的单位是秒, 为日志数据大小检查间隔.
+  每次检查统计日志数据总大小 (数据库文件大小或日志文件总大小), 只有超过
+  `SYSD_LOG_TOTAL_BYTE` 时才触发一次日志清理.
+  此检查用于在短时间写入大量日志时尽快清理, 避免 `SYSD_LOG_CLEAN_M`
+  周期过长导致日志数据总大小限制暂时失效.
+
+- `SYSD_LOG_RATE_LIMIT_INTERVAL_S` 与 `SYSD_LOG_RATE_LIMIT_BURST_N` 为日志限流
+  的全局默认值, 可被 unit 的 `Service.LogRateLimit*` 覆盖.
+  在时间窗口内超过次数的日志将被丢弃, 并写入一条 `lost` 汇总日志. 任一为 `0`
+  表示不限速.
+
+- 以上配置均仅启动时读取, daemon-reload 不生效.
+
+- 3 种日志写入模式 (带索引 / 无索引 / 日志文件) 的对比与选择建议, 见 `log.md`.
 
 ## 环境变量配置
 
@@ -220,8 +274,6 @@ pm-sysd-init, pm-sysd-ctl, pm-sysd-log 在启动时读取一组环境变量,
 | `SYSD_LIMIT_RELOAD_HARD_TIMEOUT_MS`   | 2000            | 加载进程硬超时                 |
 | `SYSD_LIMIT_LOG_LINE_BYTE`            | 512000 (500KB)  | 单条日志最大长度               |
 | `SYSD_LIMIT_LOG_PAGE_N`               | 10000           | 单次日志分页最大条数           |
-| `SYSD_LIMIT_LOG_CLEAN_INTERVAL_M`     | 60 (1 小时)     | 日志自动清理间隔               |
-| `SYSD_LIMIT_LOG_RETENTION_M`          | 4320 (72 小时)  | 日志保留时长                   |
 | `SYSD_LIMIT_WARN_INTERVAL_MIN_MS`     | 1000            | 丢弃日志警告的最小间隔         |
 | `SYSD_LIMIT_LOG_PENDING_BYTE`         | 10485760 (10MB) | 待写入日志数据总大小上限       |
 | `SYSD_LIMIT_LOG_PENDING_N`            | 100000          | 日志批发线程内部缓冲区最大条数 |

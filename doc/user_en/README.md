@@ -79,4 +79,5 @@ the instance to operate on with `pm-sysd-ctl` / `pm-sysd-log`'s instance option:
 
 - Logs are stored in a local database and kept for the last 72 hours by default;
   there is also a pm-sysd-w-specific command `sqlite-vacuum` for cleaning /
-  optimizing the database.
+  optimizing the database, and `pm-sysd-log --clean` for triggering one manual
+  log cleanup.

@@ -171,9 +171,9 @@ pub fn create_server(addr: &str, first: bool, acl: PipeAcl) -> Result<NamedPipeS
     let mut opts = ServerOptions::new();
     opts.first_pipe_instance(first);
 
-    // 调用 tokio 的 raw 接口传入 SECURITY_ATTRIBUTES; `sa` 在整个调用期间保持存活.
+    // 调用 tokio 的 raw 接口传入 SECURITY_ATTRIBUTES, `sa` 在整个调用期间保持存活
     unsafe { opts.create_with_security_attributes_raw(addr, sa.as_ptr()) }
-        .map_err(|e| PwError::Ipc(format!("create pipe `{}`: {}", addr, e)))
+        .map_err(|e| PwError::Ipc(t!("p_w.create_pipe", name = addr, err = e).to_string()))
 }
 
 /// 检查命名管道是否存在 (不建立连接).

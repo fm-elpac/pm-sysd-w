@@ -40,9 +40,7 @@ static CURRENT_STATE: AtomicU32 = AtomicU32::new(SERVICE_START_PENDING.0);
 /// 返回 `Ok(true)` 表示已作为服务运行并结束; `Ok(false)` 表示非服务模式.
 pub(super) fn dispatch(service_name: &str) -> Result<bool, PwError> {
     if SERVICE_NAME.set(to_wide(service_name)).is_err() {
-        return Err(PwError::Msg(
-            "service dispatcher already initialized".into(),
-        ));
+        return Err(PwError::Msg(t!("p_w.dispatcher_initialized").to_string()));
     }
 
     let table = [
@@ -61,7 +59,9 @@ pub(super) fn dispatch(service_name: &str) -> Result<bool, PwError> {
         Err(e) if e.code() == HRESULT::from_win32(ERROR_FAILED_SERVICE_CONTROLLER_CONNECT.0) => {
             Ok(false)
         }
-        Err(e) => Err(PwError::Msg(format!("StartServiceCtrlDispatcherW: {}", e))),
+        Err(e) => Err(PwError::Msg(
+            t!("p_w.start_dispatcher", err = e).to_string(),
+        )),
     }
 }
 
@@ -74,7 +74,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     } {
         Ok(h) => h,
         Err(e) => {
-            log::error!("RegisterServiceCtrlHandlerW: {}", e);
+            log::error!("{}", t!("p_w.register_handler", err = e));
             return;
         }
     };
@@ -96,7 +96,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     match body(stop_event()) {
         Ok(()) => report_state(SERVICE_STOPPED, 0, 0),
         Err(msg) => {
-            log::error!("service body failed: {}", msg);
+            log::error!("{}", t!("p_w.service_body_failed", msg = msg));
             // 非零 Win32 退出码表示服务启动/运行失败
             report_state(SERVICE_STOPPED, 0, 1);
         }

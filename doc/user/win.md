@@ -11,6 +11,26 @@ pm-sysd-w 主要面向 Windows. 与 Linux (仅测试用) 相比, Windows 上多�
 
 - 普通用户只读连接 `--system` 实例 (详见 [ctl.md](ctl.md)).
 
+## 优雅终止
+
+当前 Windows 上尚未实现进程的优雅终止 (`term`, 暂时是空操作). 停止 service 时,
+执行 `ExecStop` 后如果主进程仍未退出, 需要等待 `TimeoutStopSec`
+超时后才会强制终止. 因此对于没有配置 `ExecStop` 的 service, `stop` 会固定等待
+`TimeoutStopSec` (默认为 90 秒).
+
+如果不想等待, 可以用 `pm-sysd-ctl kill` 直接强制停止 (见 [ctl.md](ctl.md)).
+
+## 停止时的进程范围
+
+停止 service 时只终止直接启动的进程 (主进程以及 `ExecStop` / `ExecReload` 进程),
+不会终止它们自己再启动的下级进程. systemd 默认 (`KillMode=control-group`)
+会终止整个 cgroup, 本项目的初版没有等价的实现.
+
+- 会拉起更下级进程的 service, 应在 `ExecStop` 中自行清理这些进程,
+  否则它们会在停止后残留 (成为孤儿进程).
+
+- 目前没有 `KillMode` 配置, 也没有使用 Windows Job Object 来管理进程树.
+
 ## Windows 关机 / 注销时的限制
 
 由于 Windows 的限制, 在 Windows **关机** 或用户 **注销** 时, pm-sysd-w 无法保证

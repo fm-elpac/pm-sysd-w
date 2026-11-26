@@ -69,4 +69,4 @@ service. `pm-sysd-ctl` / `pm-sysd-log` 与其 (实例) 通信, 完成操作.
 - Windows 关机 / 注销时无法保证优雅停止 service (详见 [win.md](win.md)).
 
 - 日志保存在本地数据库中, 默认保留最近 72 小时. 另有专属命令 `sqlite-vacuum`
-  用于清理 / 优化数据库.
+  用于清理 / 优化数据库, 以及 `pm-sysd-log --clean` 用于手动触发一次日志清理.

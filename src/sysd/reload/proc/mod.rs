@@ -21,7 +21,7 @@ use crate::{
 #[cfg(test)]
 mod test;
 
-/// 通过 `pm-sysd-init --reload` 子进程加载配置的 Reloader.
+/// 通过 `pm-sysd-init --reload` 进程加载配置的 Reloader.
 ///
 /// 启动命令/参数由 `cmd` 生成, 测试时可传入别的命令.
 pub struct SelfReloader {
@@ -74,7 +74,7 @@ pub fn self_cmd() -> Vec<String> {
     vec![exe, "--reload".to_string()]
 }
 
-/// 运行加载子进程, 读取其 stdout 中的 JSON 配置
+/// 运行加载进程, 读取其 stdout 中的 JSON 配置
 async fn run_reload_subprocess(
     conf_path: &str,
     cmd: fn() -> Vec<String>,
@@ -99,8 +99,8 @@ async fn run_reload_subprocess(
     let warn_task = tokio::spawn(async move {
         sleep(soft_timeout).await;
         warn!(
-            "config load exceeded {} ms, still waiting",
-            soft_timeout.as_millis()
+            "{}",
+            t!("sysd.config_load_exceeded", ms = soft_timeout.as_millis())
         );
     });
 
@@ -118,14 +118,12 @@ async fn run_reload_subprocess(
         Ok(Ok((out, err, status))) => {
             warn_task.abort();
             if !status.success() {
-                return Err(SysdError::Failed(format!(
-                    "reload subprocess exited {}: {}",
-                    status,
-                    err.trim()
-                )));
+                return Err(SysdError::Failed(
+                    t!("sysd.reload_exited", status = status, err = err.trim()).to_string(),
+                ));
             }
             serde_json::from_str(&out)
-                .map_err(|e| SysdError::Failed(format!("reload subprocess output: {}", e)))
+                .map_err(|e| SysdError::Failed(t!("sysd.reload_output", err = e).to_string()))
         }
         Ok(Err(e)) => {
             warn_task.abort();
@@ -134,16 +132,18 @@ async fn run_reload_subprocess(
         Err(_) => {
             warn_task.abort();
             if let Err(e) = proc.kill().await {
-                return Err(SysdError::Failed(format!(
-                    "config load timed out after {} ms (kill reload subprocess: {})",
-                    hard_timeout.as_millis(),
-                    e
-                )));
+                return Err(SysdError::Failed(
+                    t!(
+                        "sysd.config_load_timeout_kill",
+                        ms = hard_timeout.as_millis(),
+                        err = e
+                    )
+                    .to_string(),
+                ));
             }
-            Err(SysdError::Failed(format!(
-                "config load timed out after {} ms",
-                hard_timeout.as_millis()
-            )))
+            Err(SysdError::Failed(
+                t!("sysd.config_load_timeout", ms = hard_timeout.as_millis()).to_string(),
+            ))
         }
     }
 }

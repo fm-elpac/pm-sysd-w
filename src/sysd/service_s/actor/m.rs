@@ -10,14 +10,17 @@ use crate::{
     sysu::{ServiceSta, UnitSta},
 };
 
-use super::super::sm::{ExitInfo, ServiceStatusInfo};
+use super::super::{
+    proc::{SubProcMO, SubProcName},
+    sm::{ServiceStatusInfo, TimerKind},
+};
 
 /// 命令回执
 pub type CmdReply = oneshot::Sender<Result<(), SysdError>>;
 
 /// 发给 ServiceS 的外部消息 (pub API).
 ///
-/// 每条消息自带 oneshot 回执, 由调用方构造; ServiceS 处理完后通过该回执回复.
+/// 每条消息自带 oneshot 回执, 由调用方构造. ServiceS 处理完后通过此回执回复.
 pub enum ServiceSM {
     /// 单个操作 (Start / Stop / ...), 回执为命令结果
     Cmd(ServiceOp, CmdReply),
@@ -33,20 +36,12 @@ pub enum ServiceSM {
 pub enum M {
     /// 外部消息包装
     M(ServiceSM),
-    /// 子进程已创建
-    Spawned { pid: Option<u32> },
-    /// 子进程创建失败
-    SpawnFailed(SysdError),
-    /// 子进程已退出
-    ChildExited(ExitInfo),
-    /// ExecStop 执行完成
-    ExecStopDone,
-    /// ExecReload 执行完成 (携带结果)
-    ReloadDone(Result<(), SysdError>),
-    /// 重启定时器到期
-    RestartTimer,
-    /// 启动超时定时器到期
-    StartTimeout,
+    /// SubProc 事件 (已启动 / 已退出)
+    SubProc(SubProcMO),
+    /// SubProc 启动失败
+    SubProcSpawnFailed { name: SubProcName, err: SysdError },
+    /// 定时器到期
+    Timer(TimerKind),
 }
 
 impl fmt::Debug for ServiceSM {
@@ -64,13 +59,13 @@ impl fmt::Debug for M {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::M(m) => f.debug_tuple("M").field(m).finish(),
-            Self::Spawned { pid } => f.debug_struct("Spawned").field("pid", pid).finish(),
-            Self::SpawnFailed(e) => f.debug_tuple("SpawnFailed").field(e).finish(),
-            Self::ChildExited(info) => f.debug_tuple("ChildExited").field(info).finish(),
-            Self::ExecStopDone => f.write_str("ExecStopDone"),
-            Self::ReloadDone(result) => f.debug_tuple("ReloadDone").field(result).finish(),
-            Self::RestartTimer => f.write_str("RestartTimer"),
-            Self::StartTimeout => f.write_str("StartTimeout"),
+            Self::SubProc(mo) => f.debug_tuple("SubProc").field(mo).finish(),
+            Self::SubProcSpawnFailed { name, err } => f
+                .debug_struct("SubProcSpawnFailed")
+                .field("name", name)
+                .field("err", err)
+                .finish(),
+            Self::Timer(kind) => f.debug_tuple("Timer").field(kind).finish(),
         }
     }
 }
@@ -98,21 +93,14 @@ impl Serialize for M {
     {
         match self {
             Self::M(m) => serializer.serialize_newtype_variant("M", 0, "M", m),
-            Self::Spawned { pid } => {
-                let mut v = serializer.serialize_struct_variant("M", 1, "Spawned", 1)?;
-                v.serialize_field("pid", pid)?;
+            Self::SubProc(mo) => serializer.serialize_newtype_variant("M", 1, "SubProc", mo),
+            Self::SubProcSpawnFailed { name, err } => {
+                let mut v = serializer.serialize_struct_variant("M", 2, "SubProcSpawnFailed", 2)?;
+                v.serialize_field("name", name)?;
+                v.serialize_field("err", err)?;
                 v.end()
             }
-            Self::SpawnFailed(e) => serializer.serialize_newtype_variant("M", 2, "SpawnFailed", e),
-            Self::ChildExited(info) => {
-                serializer.serialize_newtype_variant("M", 3, "ChildExited", info)
-            }
-            Self::ExecStopDone => serializer.serialize_unit_variant("M", 4, "ExecStopDone"),
-            Self::ReloadDone(result) => {
-                serializer.serialize_newtype_variant("M", 5, "ReloadDone", result)
-            }
-            Self::RestartTimer => serializer.serialize_unit_variant("M", 6, "RestartTimer"),
-            Self::StartTimeout => serializer.serialize_unit_variant("M", 7, "StartTimeout"),
+            Self::Timer(kind) => serializer.serialize_newtype_variant("M", 3, "Timer", kind),
         }
     }
 }

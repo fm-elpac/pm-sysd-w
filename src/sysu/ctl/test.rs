@@ -2,7 +2,7 @@
 
 use chrono::Utc;
 
-use super::{format_relative, format_status_since};
+use super::time::{format_relative, format_status_since};
 
 #[test]
 fn relative_now() {

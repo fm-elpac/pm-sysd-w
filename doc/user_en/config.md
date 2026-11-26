@@ -15,20 +15,8 @@ pm_tc = 1
 - pm-tc's `[[include]]` feature is supported: the main config file can be split
   into multiple TOML files and referenced.
 
-- The `[env]` section (optional) holds pm-sysd-w's own settings:
-
-| Field                  | Type    | Required | Default           | Description                                                        |
-| ---------------------- | ------- | -------- | ----------------- | ------------------------------------------------------------------ |
-| `SYSD_DB`              | string  | no       | `pm_sysd_w_v1.db` | Local database path (relative to the main config file's directory) |
-| `SYSD_DB_LOG_NO_INDEX` | boolean | no       | `0`               | Do not create indexes on the log table; only `0` / `1` are allowed |
-
-- `SYSD_DB` is read only at startup; `daemon-reload` does not change it.
-
-- `SYSD_DB_LOG_NO_INDEX` accepts only `0` or `1`, and defaults to `0`. When set
-  to `1`, the log table of a newly created database has no indexes, which suits
-  append-only writes of many small log entries without considering query
-  performance. It only affects newly created databases, existing databases are
-  unchanged.
+- The `[env]` section (optional) holds pm-sysd-w's own settings; see the `[env]`
+  section below.
 
 ## unit (service)
 
@@ -53,19 +41,26 @@ unit file section/key names.
 
 ### `env:Service.*`
 
-| Field                          | Type       | Required | Default           | Description                                                       |
-| ------------------------------ | ---------- | -------- | ----------------- | ----------------------------------------------------------------- |
-| `env:Service.Type`             | enum       | no       | `simple`          | Start type (values below)                                         |
-| `env:Service.RemainAfterExit`  | bool       | no       | `no`              | Whether to stay active after the process exits                    |
-| `env:Service.ExecStart`        | string     | no       | -                 | Start command (program path + args); supports `multi-line syntax` |
-| `env:Service.ExecStop`         | string     | no       | -                 | Stop command; supports `multi-line syntax`                        |
-| `env:Service.ExecReload`       | string     | no       | -                 | Reload command; supports `multi-line syntax`                      |
-| `env:Service.Restart`          | enum       | no       | `no`              | Restart policy (values below)                                     |
-| `env:Service.RestartSec`       | nonneg int | no       | `1`               | Seconds to wait before restart; only when Restart != no           |
-| `env:Service.TimeoutStartSec`  | nonneg int | no       | `90`              | Start timeout (seconds); only for `Type=oneshot`, `0` disables    |
-| `env:Service.TimeoutStopSec`   | nonneg int | no       | `90`              | Stop timeout (seconds); `0` disables                              |
-| `env:Service.WorkingDirectory` | string     | no       | inherit from init | Working directory                                                 |
-| `env:Service.Environment`      | string     | no       | -                 | Environment variable, `NAME=VALUE`; supports `multi-line syntax`  |
+| Field                                 | Type       | Required | Default           | Description                                                       |
+| ------------------------------------- | ---------- | -------- | ----------------- | ----------------------------------------------------------------- |
+| `env:Service.Type`                    | enum       | no       | `simple`          | Start type (values below)                                         |
+| `env:Service.RemainAfterExit`         | bool       | no       | `no`              | Whether to stay active after the process exits                    |
+| `env:Service.ExecStart`               | string     | no       | -                 | Start command (program path + args); supports `multi-line syntax` |
+| `env:Service.ExecStop`                | string     | no       | -                 | Stop command; supports `multi-line syntax`                        |
+| `env:Service.ExecReload`              | string     | no       | -                 | Reload command; supports `multi-line syntax`                      |
+| `env:Service.Restart`                 | enum       | no       | `no`              | Restart policy (values below)                                     |
+| `env:Service.RestartSec`              | nonneg int | no       | `1`               | Seconds to wait before restart; only when Restart != no           |
+| `env:Service.TimeoutStartSec`         | nonneg int | no       | `90`              | Start / reload phase timeout (seconds); `0` disables              |
+| `env:Service.TimeoutStopSec`          | nonneg int | no       | `90`              | Stop phase timeout (seconds); `0` disables                        |
+| `env:Service.WorkingDirectory`        | string     | no       | inherit from init | Working directory                                                 |
+| `env:Service.Environment`             | string     | no       | -                 | Environment variable, `NAME=VALUE`; supports `multi-line syntax`  |
+| `env:Service.LogRateLimitIntervalSec` | nonneg int | no       | `[env]` value     | Log rate limit interval (seconds), `0` disables                   |
+| `env:Service.LogRateLimitBurst`       | nonneg int | no       | `[env]` value     | Log rate limit burst count, `0` disables                          |
+
+- `Service.LogRateLimitIntervalSec` / `Service.LogRateLimitBurst` configure log
+  rate limiting for this unit, and default to the `[env]` global values when
+  unset. `multi-line syntax` is not supported. Either value set to `0` disables
+  rate limiting for this unit.
 
 `Type` values:
 
@@ -98,9 +93,15 @@ The overall principle is that the service must be meaningful. Specific rules:
 - If `Type=simple`, then `ExecStart` is required, because `simple` means running
   something continuously, so there must be something to run.
 
+- Multiple `ExecStart` entries are only allowed for `Type=oneshot`; `simple`
+  does not allow them.
+
 - If `ExecStart` is empty, `RemainAfterExit=yes` must also be set; then the
   service succeeds immediately when started. Otherwise, if `RemainAfterExit=no`,
   it would do nothing.
+
+- `Type=oneshot` does not allow `Restart=always`; `Restart=on-failure` is
+  allowed.
 
 #### `Environment` Value
 
@@ -128,9 +129,10 @@ Windows only; ignored on Linux.
 
 ## Multi-line Syntax
 
-The `conf` module implements parsing / checking of multi-line syntax. Currently
-the `sysd` runtime only uses the first `ExecStart` / `ExecStop` / `ExecReload`
-command.
+The `sysd` runtime executes the commands of `multi-line syntax` in order: the
+next command starts only after the previous one exits. This applies to
+`ExecStart` / `ExecStop` / `ExecReload`. `TimeoutStartSec` / `TimeoutStopSec`
+limit the whole phase, not a single command.
 
 Because TOML does not support duplicate keys, this `multi-line syntax` is
 introduced to support writing several (multi-line) `ExecStart=` or
@@ -200,6 +202,78 @@ Only built-in targets are supported; custom targets are not:
   error. This is to avoid exponentially exploding computation similar to an
   infinite loop (hang).
 
+## `[env]` (own settings)
+
+The `[env]` section (optional) holds pm-sysd-w's own settings:
+
+| Field                            | Type                 | Required | Default               | Description                                                            |
+| -------------------------------- | -------------------- | -------- | --------------------- | ---------------------------------------------------------------------- |
+| `SYSD_DB`                        | string               | no       | `pm_sysd_w_v1.db`     | Main database path (relative to the main config file's directory)      |
+| `SYSD_DB_LOG`                    | string               | no       | `pm_sysd_w_v1.log.db` | Log database path (relative to the main config file's directory)       |
+| `SYSD_DB_LOG_NO_INDEX`           | boolean              | no       | `0`                   | Do not create indexes on the log table; only `0` / `1` are allowed     |
+| `SYSD_LOG_FILE_DIR`              | string               | no       | unset                 | Log file directory; when set, the log database is disabled             |
+| `SYSD_LOG_FILE_BYTE`             | non-negative integer | no       | `104857600` (100MB)   | Maximum size of a single log file in bytes; at most `4294967296` (4GB) |
+| `SYSD_LOG_TOTAL_BYTE`            | non-negative integer | no       | `2147483648` (2GB)    | Total size of stored log data in bytes; at least `4194304` (4MB)       |
+| `SYSD_LOG_CLEAN_M`               | non-negative integer | no       | `60` (60 minutes)     | Log auto-clean interval in minutes                                     |
+| `SYSD_LOG_CLEAN_SIZE_S`          | non-negative integer | no       | `600` (10 minutes)    | Log data size check interval in seconds                                |
+| `SYSD_LOG_RETENTION_M`           | non-negative integer | no       | `4320` (72 hours)     | Log retention period in minutes                                        |
+| `SYSD_LOG_RATE_LIMIT_INTERVAL_S` | non-negative integer | no       | `30` (seconds)        | Log rate limit interval in seconds, `0` disables                       |
+| `SYSD_LOG_RATE_LIMIT_BURST_N`    | non-negative integer | no       | `10000`               | Log rate limit burst count, `0` disables                               |
+
+- `SYSD_DB` and `SYSD_DB_LOG` are read only at startup; `daemon-reload` does not
+  change them.
+
+- `SYSD_DB` and `SYSD_DB_LOG` must not point to the same file, otherwise an
+  error is returned.
+
+- `SYSD_DB_LOG_NO_INDEX` accepts only `0` or `1`, and defaults to `0`. When set
+  to `1`, the log table of a newly created log database has no indexes, which
+  suits append-only writes of many small log entries without considering query
+  performance. It only affects newly created log databases; existing log
+  databases are unchanged.
+
+- When `SYSD_LOG_FILE_DIR` is set, pm-sysd-w uses the log file mode and no
+  longer uses the log database. Log data is written to multiple `ULID.log` JSONL
+  files in that directory. A relative path is resolved against the main config
+  file's directory.
+
+  Different pm-sysd-init instances must not share the same log file directory;
+  each instance needs its own directory, otherwise log queries may produce
+  incorrect results.
+
+- `SYSD_LOG_FILE_BYTE` only takes effect in log file mode and limits the size of
+  a single `ULID.log` file. When a write would exceed this limit, the current
+  file is closed and a new one is created. The maximum allowed value is 4GB;
+  larger values are rejected.
+
+- `SYSD_LOG_TOTAL_BYTE` limits the total size of stored log data. During log
+  cleanup, besides the retention time check, pm-sysd-w also checks the total
+  size and deletes older data first when the limit is exceeded. The minimum
+  allowed value is 4MB; smaller values are rejected. There is no upper limit.
+
+- `SYSD_LOG_CLEAN_M` and `SYSD_LOG_RETENTION_M` are measured in minutes.
+  `SYSD_LOG_CLEAN_M` is the fixed-period automatic cleanup interval and
+  `SYSD_LOG_RETENTION_M` is the log retention period.
+
+- `SYSD_LOG_CLEAN_SIZE_S` is measured in seconds and is the log data size check
+  interval. Each check measures the total log data size (the database file size
+  or the total log file size) and triggers a cleanup only when it exceeds
+  `SYSD_LOG_TOTAL_BYTE`. This check cleans up promptly after a burst of log
+  writes, preventing the total size limit from being temporarily ineffective
+  when `SYSD_LOG_CLEAN_M` is long.
+
+- `SYSD_LOG_RATE_LIMIT_INTERVAL_S` and `SYSD_LOG_RATE_LIMIT_BURST_N` are the
+  global defaults for log rate limiting, and can be overridden per unit by
+  `Service.LogRateLimit*`. Log entries exceeding the burst count within the
+  interval are dropped, and a `lost` summary entry is written. Either value set
+  to `0` disables rate limiting.
+
+- All settings above are read only at startup; `daemon-reload` does not change
+  them.
+
+- For a comparison and guidance on the three log write modes (indexed / no index
+  / log file), see `log.md`.
+
 ## Environment Variable Configuration
 
 pm-sysd-init, pm-sysd-ctl, and pm-sysd-log read a set of environment variables
@@ -238,8 +312,6 @@ The unit of a numeric value is determined by the variable-name suffix:
 | `SYSD_LIMIT_RELOAD_HARD_TIMEOUT_MS`   | 2000            | Hard timeout for the reload process                   |
 | `SYSD_LIMIT_LOG_LINE_BYTE`            | 512000 (500KB)  | Maximum length of one log entry                       |
 | `SYSD_LIMIT_LOG_PAGE_N`               | 10000           | Maximum entries per log page query                    |
-| `SYSD_LIMIT_LOG_CLEAN_INTERVAL_M`     | 60 (1 hour)     | Log auto-clean interval                               |
-| `SYSD_LIMIT_LOG_RETENTION_M`          | 4320 (72 hours) | Log retention period                                  |
 | `SYSD_LIMIT_WARN_INTERVAL_MIN_MS`     | 1000            | Minimum interval for dropped-log warnings             |
 | `SYSD_LIMIT_LOG_PENDING_BYTE`         | 10485760 (10MB) | Total size limit for pending log data                 |
 | `SYSD_LIMIT_LOG_PENDING_N`            | 100000          | Max entries in the log batch thread's internal buffer |

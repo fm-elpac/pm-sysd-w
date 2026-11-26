@@ -44,7 +44,7 @@ async fn reset_failed_unknown_unit() {
 
 #[tokio::test]
 async fn handle_start_uses_job_queue() {
-    let text = unit_conf(&run_cmd(), "");
+    let text = unit_conf(&run_cmd_long(), "");
     let (sysd, _logd, _dir) = make_sysd(&text);
 
     match handle(&sysd, &SdReq::Unit(unit("t.service", SdReqUnitOp::Start))).await {

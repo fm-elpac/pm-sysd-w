@@ -7,6 +7,19 @@ use crate::{
     sysu::{ServiceSta, UnitSta},
 };
 
+use super::super::proc::{SpawnSpec, SubProcMI, SubProcMO, SubProcName};
+
+/// 定时器类别
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub enum TimerKind {
+    /// 自动重启
+    Restart,
+    /// 启动 / reload 阶段超时
+    Start,
+    /// 停止阶段超时
+    Stop,
+}
+
 /// 状态机输入数据 (事件)
 #[derive(Debug, Clone, Serialize)]
 pub enum SmInput {
@@ -16,60 +29,54 @@ pub enum SmInput {
     QueryState,
     /// 查询详细状态
     QueryStatus,
-    /// 子进程已创建 (携带 pid)
-    Spawned { pid: Option<u32> },
-    /// 子进程创建失败 (携带错误)
-    SpawnFailed(SysdError),
-    /// 子进程已退出 (自然退出或强制终止)
-    ChildExited(ExitInfo),
-    /// ExecStop 执行完成 (失败已由 actor 记录日志)
-    ExecStopDone,
-    /// ExecReload 执行完成 (携带结果)
-    ReloadDone(Result<(), SysdError>),
-    /// 重启定时器到期
-    RestartTimer,
-    /// 启动超时 (仅 Type=oneshot 使用)
-    StartTimeout,
+    /// SubProc 事件 (已启动 / 已退出)
+    SubProc(SubProcMO),
+    /// SubProc 启动失败 (携带名称与错误)
+    SubProcSpawnFailed { name: SubProcName, err: SysdError },
+    /// 定时器到期
+    Timer(TimerKind),
 }
 
 /// 状态机输出的动作 (由 ServiceS actor 执行)
 #[derive(Debug, Clone, Serialize)]
 pub enum SmOutput {
-    /// 立即返回 Cmd 响应
+    /// 立即返回当前收到的 Cmd 响应 (同步完成 / 拒绝)
     ReplyCmd(Result<(), SysdError>),
+    /// 当前操作完成: actor 回复当前 Cmd, 或之前挂起的 Cmd
+    ReplyOp(Result<(), SysdError>),
+    /// 返回被更高优先级命令中断的挂起 Cmd 响应
+    ReplyPending(Result<(), SysdError>),
+    /// 当前 Cmd 已接受, 挂起回执等待异步完成
+    DeferCmd,
     /// 返回 QueryState 响应
     ReplyState((UnitSta, ServiceSta)),
     /// 返回 QueryStatus 响应
     ReplyStatus(ServiceStatusInfo),
-    /// 启动子进程
-    SpawnChild,
-    /// 终止子进程并等待其退出
-    KillChild,
-    /// 执行 ExecStop
-    RunExecStop,
-    /// 执行 ExecReload
-    RunExecReload,
-    /// 安排定时重启
-    ScheduleRestart { secs: u32 },
-    /// 取消定时重启
-    CancelRestart,
-    /// 安排启动超时
-    ScheduleStartTimeout { secs: u32 },
-    /// 取消启动超时
-    CancelStartTimeout,
+    /// 按完整启动规格启动一个 SubProc
+    SpawnSubProc(SpawnSpec),
+    /// 向运行中的 SubProc 下发控制命令
+    SubProc {
+        /// SubProc 名称
+        name: SubProcName,
+        /// 控制命令
+        cmd: SubProcMI,
+    },
+    /// 安排定时器
+    ScheduleTimer { kind: TimerKind, secs: u32 },
+    /// 取消定时器
+    CancelTimer(TimerKind),
     /// 请求退出并上报终止状态 (ServiceS 不自行退出, 由 ServiceD 回发 Exit)
     RequestExit { status: ServiceStatus },
 }
 
 /// 一个 service 的详细运行状态快照 (供 `QueryStatus` 回复).
 ///
-/// 同时用于 ServiceS 状态机查询结果与 ServiceD 的 status 查询, 避免在各层之间
-/// 传递冗长的元组.
+/// 同时用于 ServiceS 状态机查询结果与 ServiceD 的 status 查询.
 #[derive(Debug, Clone, Copy, Serialize)]
 pub struct ServiceStatusInfo {
     /// 激活状态
     pub active: UnitSta,
-    /// 子状态
+    /// sub 状态
     pub sub: ServiceSta,
     /// 运行中进程 pid
     pub pid: Option<u32>,
@@ -93,15 +100,6 @@ impl ServiceStatusInfo {
             since: None,
         }
     }
-}
-
-/// 子进程退出信息 (纯数据)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct ExitInfo {
-    /// 是否成功退出 (退出码 0)
-    pub success: bool,
-    /// 退出状态码
-    pub code: Option<i32>,
 }
 
 /// 一个 service 的终止状态 (上报给 ServiceD, 用于保留最近状态)

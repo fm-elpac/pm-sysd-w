@@ -3,10 +3,11 @@
 //! 管理由 pm-sysd-init 启动的进程 (process).
 //! 初版只支持 service 一种 unit 类型.
 //!
-//! 采用多 actor 架构: 每个关键组件是 `tokio::spawn` 的 async task, 持有自己的内部状态.
-//! 组件之间通过 channel 发送消息通信 (事件驱动).
+//! 连接收到的请求统一由 [`server::route`] 路由:
+//! 部分命令 (exit / soft-reboot / sqlite-vacuum / whoami)
+//! 由 route 处理, 其余请求转发给 LogD / UnitD.
 //!
-//! systemd 风格的状态定义与打印工具已移到 [`crate::sysu`].
+//! LogD 与 UnitD 由 [`init`] 创建后交给 server.
 
 pub mod init;
 pub mod reload;
@@ -15,7 +16,6 @@ mod error;
 mod server;
 mod service_d;
 mod service_s;
-mod sys_d;
 mod timer_d;
 mod timer_s;
 mod unit_d;
@@ -26,7 +26,7 @@ mod test_util;
 
 pub use error::SysdError;
 pub use server::{Server, ServerSender, Shutdown};
-pub use sys_d::{SysD, SysDM};
+pub use unit_d::{UnitD, UnitDM};
 pub use util::send_reply;
 
 /// 内置 target: `default.target`

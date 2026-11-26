@@ -1,10 +1,10 @@
-//! jsonl 模块错误.
+//! jsonl 模块错误
 
 use std::{error::Error, fmt};
 
 /// jsonl 模块错误.
 ///
-/// 只包含 编解码 / 版本检查 相关错误; 消息收发 IO 错误 见 `pa::PaError`.
+/// 只包含 编解码 / 版本检查 相关错误. 消息收发 IO 错误见 `pa::PaError`.
 #[derive(Debug, Clone)]
 pub enum JsonlError {
     /// 编解码 (serde_json) 错误

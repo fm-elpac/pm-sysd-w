@@ -23,8 +23,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     conf::Unit,
-    jsonl::SdRes,
-    logd::Logd,
+    jsonl::{SdRes, SdResErr},
+    logd::LogUnitSender,
     sysd::{
         SysdError, send_reply,
         service_s::{ServiceS, ServiceSM},
@@ -55,15 +55,11 @@ pub struct ServiceD {
 
 impl ServiceD {
     /// 启动 ServiceD actor, 返回句柄
-    pub fn spawn(logd: Logd, channel_capacity_n: usize) -> Self {
+    pub fn spawn(channel_capacity_n: usize) -> Self {
         let (tx, rx) = mpsc::channel(channel_capacity_n);
         let self_tx = tx.clone();
 
-        tokio::spawn(async move {
-            Actor::new(rx, self_tx, logd, channel_capacity_n)
-                .run()
-                .await
-        });
+        tokio::spawn(async move { Actor::new(rx, self_tx, channel_capacity_n).run().await });
 
         Self { tx }
     }
@@ -103,8 +99,6 @@ pub struct Actor {
     rx: mpsc::Receiver<M>,
     /// 消息发送端 (供构造 ServiceS 持有的 ServiceD 句柄)
     tx: mpsc::Sender<M>,
-    /// Logd 句柄 (创建 ServiceS 时传递)
-    logd: Logd,
     /// ServiceS 邮箱通道容量
     channel_capacity_n: usize,
     /// 活跃 ServiceS 句柄 (状态机不持有句柄, 由 actor 持有)
@@ -117,19 +111,13 @@ pub struct Actor {
 
 impl Actor {
     /// 创建 actor
-    fn new(
-        rx: mpsc::Receiver<M>,
-        tx: mpsc::Sender<M>,
-        logd: Logd,
-        channel_capacity_n: usize,
-    ) -> Self {
+    fn new(rx: mpsc::Receiver<M>, tx: mpsc::Sender<M>, channel_capacity_n: usize) -> Self {
         trace!("new");
 
         Self {
             sm: Sm::new(),
             rx,
             tx,
-            logd,
             channel_capacity_n,
             handles: HashMap::new(),
             pending_stop_all: None,
@@ -145,25 +133,25 @@ impl Actor {
             trace!("recv {:?}", m);
 
             match m {
-                M::M(ServiceDM::Unit(cmd, reply)) => {
+                M::M(ServiceDM::Unit(cmd, log, reply)) => {
                     let (s1, actions) = self.sm.t(SmInput::Unit(cmd));
                     self.sm = s1;
-                    self.exec_actions_r(actions, reply).await;
+                    self.exec_actions_r(actions, Some(log), reply).await;
                 }
-                M::M(ServiceDM::StartMany(services, reply)) => {
+                M::M(ServiceDM::StartMany(services, logs, reply)) => {
                     let (s1, actions) = self.sm.t(SmInput::StartMany(services));
                     self.sm = s1;
-                    self.exec_start_many(actions, reply).await;
+                    self.exec_start_many(actions, logs, reply).await;
                 }
                 M::StartManyDone(result, reply) => {
                     let (s1, actions) = self.sm.t(SmInput::StartManyDone(result));
                     self.sm = s1;
-                    self.exec_actions_d(actions, reply).await;
+                    self.exec_actions_d(actions, None, reply).await;
                 }
                 M::M(ServiceDM::Exit(reply)) => {
                     let (s1, actions) = self.sm.t(SmInput::Exit);
                     self.sm = s1;
-                    self.exec_actions_d(actions, reply).await;
+                    self.exec_actions_d(actions, None, reply).await;
                 }
                 M::M(ServiceDM::QueryState { name, reply }) => {
                     query::spawn_query_state(
@@ -215,11 +203,11 @@ impl Actor {
                     match handle {
                         Some(h) => {
                             if h.send(ServiceSM::Exit).await.is_err() {
-                                error!("service `{}` stopped before exit command delivery", name);
+                                error!("{}", t!("sysd.stopped_before_exit", name = name));
                             }
                         }
                         None => {
-                            error!("service `{}` exit request without handle", name);
+                            error!("{}", t!("sysd.exit_no_handle", name = name));
                         }
                     }
                     self.maybe_finish_stop_all().await;
@@ -234,9 +222,15 @@ impl Actor {
     }
 
     /// 执行状态机输出的动作列表 (Unit 命令路径, 回执为 `SdRes`)
-    async fn exec_actions_r(&mut self, actions: Vec<SmOutput>, reply: oneshot::Sender<SdRes>) {
+    async fn exec_actions_r(
+        &mut self,
+        actions: Vec<SmOutput>,
+        log: Option<LogUnitSender>,
+        reply: oneshot::Sender<SdRes>,
+    ) {
         // reply 只能使用一次, 重复使用说明状态机输出有 BUG
         let mut reply = Some(reply);
+        let mut log = log;
 
         for a in actions {
             match a {
@@ -249,15 +243,23 @@ impl Actor {
                         Some(handle) => {
                             let (svc_tx, svc_rx) = oneshot::channel();
                             if handle.send(op.into_sm(svc_tx)).await.is_err() {
-                                error!("service `{}` stopped before command delivery", name);
-                                send_reply(t, SdRes::Err("service stopped".to_string()));
+                                error!("{}", t!("sysd.stopped_before_command", name = name));
+                                send_reply(
+                                    t,
+                                    SdRes::Err(SdResErr::M(t!("sysd.service_stopped").to_string())),
+                                );
                             } else {
                                 spawn_cmd_mapping(svc_rx, t);
                             }
                         }
                         None => {
-                            error!("service `{}` not running", name);
-                            send_reply(t, SdRes::Err(format!("Unit {} not running.", name)));
+                            error!("{}", t!("sysd.not_running", name = name));
+                            send_reply(
+                                t,
+                                SdRes::Err(SdResErr::M(
+                                    t!("sysd.unit_not_running", name = name).to_string(),
+                                )),
+                            );
                         }
                     }
                 }
@@ -267,7 +269,7 @@ impl Actor {
                     for h in self.handles.values() {
                         let (svc_tx, svc_rx) = oneshot::channel();
                         if h.send(op.into_sm(svc_tx)).await.is_err() {
-                            error!("service stopped before broadcast command delivery");
+                            error!("{}", t!("sysd.stopped_before_broadcast"));
                         } else {
                             rxs.push(svc_rx);
                         }
@@ -276,15 +278,19 @@ impl Actor {
                 }
                 SmOutput::StartService { name, conf } => {
                     let t = reply.take().unwrap();
-                    let handle = self.spawn_service(name.clone(), conf);
+                    let log = log.take().expect("StartService without LogUnitSender");
+                    let handle = self.spawn_service(name.clone(), conf, log).await;
                     let (svc_tx, svc_rx) = oneshot::channel();
                     if handle
                         .send(ServiceSM::Cmd(ServiceOp::Start, svc_tx))
                         .await
                         .is_err()
                     {
-                        error!("service `{}` stopped before start command delivery", name);
-                        send_reply(t, SdRes::Err("service stopped".to_string()));
+                        error!("{}", t!("sysd.stopped_before_start", name = name));
+                        send_reply(
+                            t,
+                            SdRes::Err(SdResErr::M(t!("sysd.service_stopped").to_string())),
+                        );
                     } else {
                         spawn_cmd_mapping(svc_rx, t);
                     }
@@ -298,10 +304,12 @@ impl Actor {
     async fn exec_actions_d(
         &mut self,
         actions: Vec<SmOutput>,
+        log: Option<LogUnitSender>,
         reply: oneshot::Sender<Result<(), SysdError>>,
     ) {
         // reply 只能使用一次, 重复使用说明状态机输出有 BUG
         let mut reply = Some(reply);
+        let mut log = log;
 
         for a in actions {
             match a {
@@ -312,24 +320,25 @@ impl Actor {
                     Some(handle) => {
                         let (svc_tx, svc_rx) = oneshot::channel();
                         if handle.send(op.into_sm(svc_tx)).await.is_err() {
-                            error!("service `{}` stopped before command delivery", name);
+                            error!("{}", t!("sysd.stopped_before_command", name = name));
                         } else {
                             spawn_cmd_log(svc_rx, name);
                         }
                     }
                     None => {
-                        error!("service `{}` not running", name);
+                        error!("{}", t!("sysd.not_running", name = name));
                     }
                 },
                 SmOutput::StartService { name, conf } => {
-                    let handle = self.spawn_service(name.clone(), conf);
+                    let log = log.take().expect("StartService without LogUnitSender");
+                    let handle = self.spawn_service(name.clone(), conf, log).await;
                     let (svc_tx, svc_rx) = oneshot::channel();
                     if handle
                         .send(ServiceSM::Cmd(ServiceOp::Start, svc_tx))
                         .await
                         .is_err()
                     {
-                        error!("service `{}` stopped before start command delivery", name);
+                        error!("{}", t!("sysd.stopped_before_start", name = name));
                     } else {
                         spawn_cmd_log(svc_rx, name);
                     }
@@ -348,18 +357,19 @@ impl Actor {
 
     /// 执行批量启动 (StartMany) 的动作列表.
     ///
-    /// 若状态机直接返回 ReplyResult (例如已退出), 立即回复; 否则收集各 service
+    /// 若状态机直接返回 ReplyResult (例如已退出), 立即回复. 否则收集各 service
     /// 的启动回执, 后台汇总后通过内部事件回投, 不阻塞 actor 主循环.
     async fn exec_start_many(
         &mut self,
         actions: Vec<SmOutput>,
+        logs: HashMap<String, LogUnitSender>,
         reply: oneshot::Sender<Result<(), SysdError>>,
     ) {
         if actions
             .iter()
             .any(|a| matches!(a, SmOutput::ReplyResult(_)))
         {
-            self.exec_actions_d(actions, reply).await;
+            self.exec_actions_d(actions, None, reply).await;
             return;
         }
 
@@ -369,18 +379,21 @@ impl Actor {
         for a in actions {
             match a {
                 SmOutput::StartService { name, conf } => {
-                    let handle = self.spawn_service(name.clone(), conf);
+                    let log = logs
+                        .get(&name)
+                        .cloned()
+                        .expect("StartService without LogUnitSender");
+                    let handle = self.spawn_service(name.clone(), conf, log).await;
                     let (svc_tx, svc_rx) = oneshot::channel();
                     if handle
                         .send(ServiceSM::Cmd(ServiceOp::Start, svc_tx))
                         .await
                         .is_err()
                     {
-                        error!("service `{}` stopped before start command delivery", name);
-                        result = Err(SysdError::Failed(format!(
-                            "service `{}` stopped before start command delivery",
-                            name
-                        )));
+                        error!("{}", t!("sysd.stopped_before_start", name = name));
+                        result = Err(SysdError::Failed(
+                            t!("sysd.stopped_before_start", name = name).to_string(),
+                        ));
                     } else {
                         rxs.push(svc_rx);
                     }
@@ -389,18 +402,19 @@ impl Actor {
                     Some(handle) => {
                         let (svc_tx, svc_rx) = oneshot::channel();
                         if handle.send(op.into_sm(svc_tx)).await.is_err() {
-                            error!("service `{}` stopped before command delivery", name);
-                            result = Err(SysdError::Failed(format!(
-                                "service `{}` stopped before command delivery",
-                                name
-                            )));
+                            error!("{}", t!("sysd.stopped_before_command", name = name));
+                            result = Err(SysdError::Failed(
+                                t!("sysd.stopped_before_command", name = name).to_string(),
+                            ));
                         } else {
                             rxs.push(svc_rx);
                         }
                     }
                     None => {
-                        error!("service `{}` not running", name);
-                        result = Err(SysdError::Failed(format!("service `{}` not running", name)));
+                        error!("{}", t!("sysd.not_running", name = name));
+                        result = Err(SysdError::Failed(
+                            t!("sysd.not_running", name = name).to_string(),
+                        ));
                     }
                 },
                 _ => unreachable!("unexpected ServiceD action for StartMany"),
@@ -414,11 +428,11 @@ impl Actor {
     ///
     /// 先同步登记句柄与状态机 active 状态, 再让调用方投递初始命令, 保证 ServiceS
     /// 的退出请求不会先于句柄登记到达.
-    fn spawn_service(&mut self, name: String, conf: Unit) -> ServiceS {
+    async fn spawn_service(&mut self, name: String, conf: Unit, sender: LogUnitSender) -> ServiceS {
         let sd = ServiceD {
             tx: self.tx.clone(),
         };
-        let handle = ServiceS::spawn(conf.clone(), self.logd.clone(), sd, self.channel_capacity_n);
+        let handle = ServiceS::spawn(conf.clone(), sender, sd, self.channel_capacity_n).await;
         let (s1, actions) = self.sm.clone().t(SmInput::ServiceStarted {
             name: name.clone(),
             conf,
@@ -446,7 +460,7 @@ impl Actor {
         for h in &handles {
             let (tx, rx) = oneshot::channel();
             if h.send(ServiceSM::Cmd(ServiceOp::Stop, tx)).await.is_err() {
-                error!("service stopped before stop command delivery");
+                error!("{}", t!("sysd.stopped_before_stop"));
             } else {
                 rxs.push(rx);
             }
@@ -454,8 +468,8 @@ impl Actor {
         for rx in rxs {
             match rx.await {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => error!("service stop failed: {}", e),
-                Err(_) => error!("service stopped before stop reply"),
+                Ok(Err(e)) => error!("{}", t!("sysd.stop_failed", err = e)),
+                Err(_) => error!("{}", t!("sysd.stopped_before_stop_reply")),
             }
         }
     }
@@ -498,7 +512,7 @@ impl fmt::Debug for Actor {
     }
 }
 
-/// 等待批量启动的全部 ServiceS 命令回执, 汇总后回投内部事件.
+/// 等待批量启动的全部 ServiceS 命令回执, 汇总后回投内部事件
 fn spawn_start_many_wait(
     self_tx: mpsc::Sender<M>,
     rxs: Vec<oneshot::Receiver<Result<(), SysdError>>>,
@@ -516,13 +530,13 @@ fn spawn_start_many_wait(
                 }
                 Err(_) => {
                     if result.is_ok() {
-                        result = Err(SysdError::Failed("service stopped".to_string()));
+                        result = Err(SysdError::Failed(t!("sysd.service_stopped").to_string()));
                     }
                 }
             }
         }
         if self_tx.send(M::StartManyDone(result, reply)).await.is_err() {
-            error!("send start-many-done to ServiceD actor failed (actor stopped)");
+            error!("{}", t!("sysd.send_start_many_done"));
         }
     });
 }
@@ -532,8 +546,8 @@ fn spawn_cmd_mapping(rx: oneshot::Receiver<Result<(), SysdError>>, tx: oneshot::
     tokio::spawn(async move {
         let resp = match rx.await {
             Ok(Ok(())) => SdRes::Ok(None),
-            Ok(Err(e)) => SdRes::Err(e.to_string()),
-            Err(_) => SdRes::Err("service stopped".to_string()),
+            Ok(Err(e)) => SdRes::Err(SdResErr::M(e.to_string())),
+            Err(_) => SdRes::Err(SdResErr::M(t!("sysd.service_stopped").to_string())),
         };
         send_reply(tx, resp);
     });
@@ -555,7 +569,7 @@ fn spawn_cmd_all_mapping(
         }
         let resp = match result {
             Ok(()) => SdRes::Ok(None),
-            Err(e) => SdRes::Err(e.to_string()),
+            Err(e) => SdRes::Err(SdResErr::M(e.to_string())),
         };
         send_reply(tx, resp);
     });
@@ -565,7 +579,7 @@ fn spawn_cmd_all_mapping(
 fn spawn_cmd_log(rx: oneshot::Receiver<Result<(), SysdError>>, name: String) {
     tokio::spawn(async move {
         if let Ok(Err(e)) = rx.await {
-            error!("service `{}` command failed: {}", name, e);
+            error!("{}", t!("sysd.command_failed", name = name, err = e));
         }
     });
 }

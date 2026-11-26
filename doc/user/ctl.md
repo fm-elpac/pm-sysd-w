@@ -78,6 +78,14 @@ sqlite-vacuum
 - unit 名称未写后缀时, 自动补 `.service` (例如 `status test` 等价于
   `status test.service`).
 
+- 同一个 service 同一时刻只执行一个修改命令. 重复或低优先级命令立即报错,
+  更高优先级命令会中断当前命令. 优先级从低到高为 `start` / `reload` < `restart`
+  < `stop` < `kill`.
+
+- `kill` 在本项目中表示 "强制停止": 不执行 `ExecStop`, 直接终止进程并使 unit
+  变为 inactive. 这与 `systemctl kill` 不同 (后者只发送信号, unit 状态不变),
+  也不支持 `--signal` / `--kill-whom` 等选项.
+
 - `list-units` / `status` / `list-timers` 的输出格式尽量模仿 `systemctl`,
   与本项目无关的字段省略.
 
@@ -99,11 +107,12 @@ sqlite-vacuum
   `stopping`, 管理器未运行时输出 `offline`, 查询状态失败时输出 `unknown`.
   本项目暂不使用 `maintenance`.
 
-- `whoami` 会把请求发给 pm-sysd-init 处理. 带一个 PID 参数时, 查询该 PID 是否
-  属于正在运行的 service; 命中则输出 `Service=名称`, 未命中输出错误并返回非零.
-  不带参数时的含义与 systemctl 不同: 返回 pm-sysd-init 自身信息 (`InstanceType`,
-  `InstanceName`, `Pid`, 作为 Windows 服务运行时还有 `ServiceName`). 默认多行
-  `KEY=VALUE` 输出; 加 `--json` 改为单行 JSON, key 与文本格式相同.
+- `whoami` 会把请求发给 pm-sysd-init 处理. 带一个 PID 参数时, 查询此 PID
+  是否属于正在运行的 service; 命中则输出 `Service=名称`,
+  未命中输出错误并返回非零. 不带参数时的含义与 systemctl 不同: 返回 pm-sysd-init
+  自身信息 (`InstanceType`, `InstanceName`, `Pid`, 作为 Windows 服务运行时还有
+  `ServiceName`). 默认多行 `KEY=VALUE` 输出; 加 `--json` 改为单行 JSON, key
+  与文本格式相同.
 
 - `show` 与 `cat` 输出相同的全部受支持配置字段: `show` 为 `key=value` (key
   与配置一致, 如 `Service.ExecStart`), `cat` 为 pretty JSON (不模仿 systemd 的

@@ -27,3 +27,19 @@ fn acp_fallback_finish_decodes_pending() {
     assert_eq!(d.decode(&bytes).unwrap(), "");
     assert_eq!(d.finish().unwrap(), "é");
 }
+
+#[test]
+fn utf8_decode_roundtrip() {
+    let mut d = TextDecoder::new();
+    assert_eq!(d.decode("hello".as_bytes()).unwrap(), "hello");
+    assert_eq!(d.finish().unwrap(), "");
+}
+
+#[test]
+fn utf8_split_multibyte_char() {
+    // "é" 的 UTF-8 编码为 0xC3 0xA9, 跨块切分.
+    let mut d = TextDecoder::new();
+    assert_eq!(d.decode(&[0xC3]).unwrap(), "");
+    assert_eq!(d.decode(&[0xA9]).unwrap(), "é");
+    assert_eq!(d.finish().unwrap(), "");
+}

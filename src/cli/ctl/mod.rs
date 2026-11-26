@@ -9,7 +9,7 @@
 //! ctl 的输出格式 (内容/列对齐) 与退出码尽量模仿 `systemctl`, 参考
 //! <https://www.freedesktop.org/software/systemd/man/latest/systemctl.html>.
 //!
-//! - 表格命令 (`list-units`) 使用动态列宽: 每列左对齐, 列宽取该列内容
+//! - 表格命令 (`list-units`) 使用动态列宽: 每列左对齐, 列宽取此列内容
 //!   最长值, 列间以一个空格分隔; 首行打印大写列名, 整表左侧空两格
 //!   (对应 systemctl 的状态圆点列, 本项目省略圆点/颜色).
 //! - 退出码遵循 LSB 约定: 0 = 成功/active, 1 = 非 enabled / 非 failed,
@@ -22,43 +22,27 @@ use std::process::ExitCode;
 use tokio::runtime::Runtime;
 
 use crate::{
-    cli::{complete_unit, connect, resolve_instance, set_instance},
-    conf::limit::SysdClientLimit,
+    cli::{connect, resolve_instance},
+    conf::limit::{EnvSys, SysdClientLimit},
     jsonl::{
-        SdReq, SdReqUnitList, SdReqUnitdRO, SdReqWhoami, SdRes, SdResUnitState, decode_frame,
-        encode_frame,
+        SdReq, SdReqUnitList, SdReqUnitdRO, SdRes, SdResUnitState, decode_frame, encode_frame,
     },
     pa::{Instance, ipc_exists},
-    sysu::ctl::{print_list_units, print_response, print_whoami},
+    sysu::ctl::print_list_units,
 };
 
+mod a;
 mod error;
-
-#[cfg(test)]
-mod test;
+mod p;
 
 pub use error::CtlError;
 
-/// `list-units` 分页拉取时每页最多请求条数
-const LIST_UNITS_LIMIT: u32 = 1000;
-
-/// pm-sysd-ctl 命令行参数 (原始, 未做命令语义检查)
-struct Args {
-    /// 实例 (未显式指定时为 `None`, 连接时再解析默认实例)
-    instance: Option<Instance>,
-    /// 命令 (字符串)
-    command: String,
-    /// unit 位置参数
-    units: Vec<String>,
-    /// `--now` (用于 `enable --now` / `disable --now`)
-    now: bool,
-    /// `--json` (用于 `whoami`, 单行 JSON 输出)
-    json: bool,
-}
+use a::{LIST_UNITS_LIMIT, build_command, build_whoami, parse_args};
+use p::{print_help, print_response, print_whoami};
 
 /// pm-sysd-ctl 命令行入口
 pub fn main(a: Vec<String>) -> Result<(), ExitCode> {
-    let limit = SysdClientLimit::from_env();
+    let limit = SysdClientLimit::from_env(&EnvSys);
 
     if a.is_empty() || a.iter().any(|s| s == "-h" || s == "--help") {
         print_help();
@@ -73,13 +57,13 @@ pub fn main(a: Vec<String>) -> Result<(), ExitCode> {
         }
     };
 
-    // 在发送命令之前, 先做命令语法检查.
+    // 在发送命令之前, 先做命令语法检查
     if args.now && !matches!(args.command.as_str(), "enable" | "disable" | "mask") {
-        eprintln!("--now is only valid with enable/disable/mask");
+        eprintln!("{}", t!("cli.ctl.now_requires"));
         return Err(ExitCode::FAILURE);
     }
     if args.json && args.command != "whoami" {
-        eprintln!("--json is only valid with whoami");
+        eprintln!("{}", t!("cli.ctl.json_requires"));
         return Err(ExitCode::FAILURE);
     }
 
@@ -109,11 +93,11 @@ pub fn main(a: Vec<String>) -> Result<(), ExitCode> {
         }
     };
 
-    // 解析 实际连接的实例: 未显式指定时, 优先 --system, 不存在则回退 --user.
+    // 解析实际连接的实例: 未显式指定时, 优先 --system, 不存在则回退 --user
     let instance = match resolve_instance(args.instance) {
         Ok(i) => i,
         Err(e) => {
-            // is-system-running 在管理器未运行时输出 offline (模仿 systemctl).
+            // is-system-running 在管理器未运行时输出 offline (模仿 systemctl)
             if args.command == "is-system-running" {
                 println!("offline");
                 return Err(ExitCode::from(1));
@@ -149,285 +133,6 @@ pub fn main(a: Vec<String>) -> Result<(), ExitCode> {
             Err(ExitCode::FAILURE)
         }
     }
-}
-
-/// 解析命令行参数 (不含命令语义检查)
-fn parse_args(a: &[String]) -> Result<Args, CtlError> {
-    let mut instance: Option<Instance> = None;
-    let mut command: Option<String> = None;
-    let mut units = Vec::new();
-    let mut now = false;
-    let mut json = false;
-
-    let mut i = 0;
-    while i < a.len() {
-        let arg = &a[i];
-        match arg.as_str() {
-            "--system" => set_instance(&mut instance, Instance::System).map_err(CtlError::Msg)?,
-            "--user" => set_instance(&mut instance, Instance::User).map_err(CtlError::Msg)?,
-            "--now" => now = true,
-            "--json" => json = true,
-            "--wait" | "--no-block" => {}
-            "-h" | "--help" => {}
-            _ => {
-                if let Some(v) = arg.strip_prefix("--machine=") {
-                    set_instance(&mut instance, Instance::Machine(v.to_string()))
-                        .map_err(CtlError::Msg)?;
-                } else if let Some(v) = arg.strip_prefix("-M=") {
-                    set_instance(&mut instance, Instance::Machine(v.to_string()))
-                        .map_err(CtlError::Msg)?;
-                } else if arg == "-M" {
-                    i += 1;
-                    let v = a
-                        .get(i)
-                        .ok_or_else(|| CtlError::Msg("-M needs NAME".into()))?;
-                    set_instance(&mut instance, Instance::Machine(v.clone()))
-                        .map_err(CtlError::Msg)?;
-                } else if arg.starts_with('-') {
-                    return Err(CtlError::Msg(format!("unknown option: {}", arg)));
-                } else if command.is_none() {
-                    command = Some(arg.clone());
-                } else {
-                    units.push(arg.clone());
-                }
-            }
-        }
-        i += 1;
-    }
-
-    let command = command.ok_or_else(|| CtlError::Msg("missing command".into()))?;
-
-    Ok(Args {
-        instance,
-        command,
-        units,
-        now,
-        json,
-    })
-}
-
-/// 把 `whoami` 参数转换为结构化 [`SdReq`].
-///
-/// 支持 0 或 1 个 pid 参数 (pid 必须为 u32 十进制整数).
-fn build_whoami(units: &[String]) -> Result<SdReq, CtlError> {
-    let pid = match units.len() {
-        0 => None,
-        1 => match units[0].parse::<u32>() {
-            Ok(p) => Some(p),
-            Err(_) => {
-                return Err(CtlError::Msg(format!("invalid pid: {}", units[0])));
-            }
-        },
-        _ => {
-            return Err(CtlError::Msg("command `whoami` takes at most 1 pid".into()));
-        }
-    };
-    Ok(SdReq::Whoami(SdReqWhoami { pid }))
-}
-
-/// 把命令字符串 + 参数转换为结构化 [`SdReq`], 并做语法检查
-fn build_command(command: &str, units: &[String], now: bool) -> Result<SdReq, CtlError> {
-    use crate::jsonl::{
-        SdReq as C, SdReqSysd as Sy, SdReqUnit as U, SdReqUnitOp as Op, SdReqUnitOpRO as Rop,
-        SdReqUnitRO as Ur, SdReqUnitd as Ud, SdReqUnitdRO as Udr,
-    };
-
-    if now && !matches!(command, "enable" | "disable" | "mask") {
-        return Err(CtlError::Msg(
-            "--now is only valid with enable/disable/mask".into(),
-        ));
-    }
-
-    // 读取恰好 1 个 unit 参数 (名称未写后缀时自动补 `.service`)
-    let unit = |name: &str| -> Result<String, CtlError> {
-        match units.len() {
-            1 => Ok(complete_unit(&units[0])),
-            0 => Err(CtlError::Msg(format!(
-                "command `{}` needs a unit name",
-                name
-            ))),
-            _ => Err(CtlError::Msg(format!(
-                "command `{}` takes only 1 unit name",
-                name
-            ))),
-        }
-    };
-
-    // 读取恰好 1 个 target 参数 (set-default 原样透传, 不做补全)
-    let target = |name: &str| -> Result<String, CtlError> {
-        match units.len() {
-            1 => Ok(units[0].clone()),
-            0 => Err(CtlError::Msg(format!(
-                "command `{}` needs a target name",
-                name
-            ))),
-            _ => Err(CtlError::Msg(format!(
-                "command `{}` takes only 1 target name",
-                name
-            ))),
-        }
-    };
-
-    // 要求 0 个参数
-    let no_args = |name: &str| -> Result<(), CtlError> {
-        if units.is_empty() {
-            Ok(())
-        } else {
-            Err(CtlError::Msg(format!(
-                "command `{}` takes no arguments",
-                name
-            )))
-        }
-    };
-
-    Ok(match command {
-        "list-units" => {
-            no_args(command)?;
-            C::UnitdRO(Udr::ListUnits(SdReqUnitList {
-                limit: LIST_UNITS_LIMIT,
-                cursor: None,
-            }))
-        }
-        "list-timers" => {
-            no_args(command)?;
-            C::UnitdRO(Udr::ListTimers)
-        }
-        "is-active" | "is-failed" | "is-enabled" => C::UnitRO(Ur {
-            name: unit(command)?,
-            op: Rop::UnitState,
-        }),
-        "status" => C::UnitRO(Ur {
-            name: unit(command)?,
-            op: Rop::Status,
-        }),
-        "show" | "cat" => C::UnitRO(Ur {
-            name: unit(command)?,
-            op: Rop::Config,
-        }),
-        "list-dependencies" => C::UnitRO(Ur {
-            name: unit(command)?,
-            op: Rop::ListDependencies,
-        }),
-        "start" => C::Unit(U {
-            name: unit(command)?,
-            op: Op::Start,
-        }),
-        "stop" => C::Unit(U {
-            name: unit(command)?,
-            op: Op::Stop,
-        }),
-        "reload" => C::Unit(U {
-            name: unit(command)?,
-            op: Op::Reload,
-        }),
-        "restart" => C::Unit(U {
-            name: unit(command)?,
-            op: Op::Restart,
-        }),
-        "try-restart" => C::Unit(U {
-            name: unit(command)?,
-            op: Op::TryRestart,
-        }),
-        "reload-or-restart" => C::Unit(U {
-            name: unit(command)?,
-            op: Op::ReloadOrRestart,
-        }),
-        "try-reload-or-restart" => C::Unit(U {
-            name: unit(command)?,
-            op: Op::TryReloadOrRestart,
-        }),
-        "kill" => C::Unit(U {
-            name: unit(command)?,
-            op: Op::Kill,
-        }),
-        "clean" => C::Unit(U {
-            name: unit(command)?,
-            op: Op::Clean,
-        }),
-        "reset-failed" => C::Unit(U {
-            name: match units.len() {
-                0 => String::new(),
-                1 => complete_unit(&units[0]),
-                _ => {
-                    return Err(CtlError::Msg(
-                        "command `reset-failed` takes at most 1 unit name".into(),
-                    ));
-                }
-            },
-            op: Op::ResetFailed,
-        }),
-        "enable" => C::Unit(U {
-            name: unit(command)?,
-            op: Op::Enable { now },
-        }),
-        "disable" => C::Unit(U {
-            name: unit(command)?,
-            op: Op::Disable { now },
-        }),
-        "reenable" => C::Unit(U {
-            name: unit(command)?,
-            op: Op::Reenable,
-        }),
-        "preset" => C::Unit(U {
-            name: unit(command)?,
-            op: Op::Preset,
-        }),
-        "mask" => C::Unit(U {
-            name: unit(command)?,
-            op: Op::Mask { now },
-        }),
-        "unmask" => C::Unit(U {
-            name: unit(command)?,
-            op: Op::Unmask,
-        }),
-        "get-default" => {
-            no_args(command)?;
-            C::UnitdRO(Udr::GetDefault)
-        }
-        "set-default" => C::UnitD(Ud::SetDefault {
-            target: target(command)?,
-        }),
-        "is-system-running" => {
-            no_args(command)?;
-            C::UnitdRO(Udr::SystemState)
-        }
-        "show-environment" => {
-            no_args(command)?;
-            C::UnitdRO(Udr::ShowEnvironment)
-        }
-        "set-environment" => {
-            no_args(command)?;
-            C::UnitD(Ud::SetEnvironment)
-        }
-        "unset-environment" => {
-            no_args(command)?;
-            C::UnitD(Ud::UnsetEnvironment)
-        }
-        // import-environment 是 ctl 本地功能, 不直接对应一条 init 请求.
-        // 实现时: 读取 ctl 自身进程对应名称的环境变量, 用其值调用 set-environment.
-        // 目前不实现.
-        "import-environment" => {
-            no_args(command)?;
-            return Err(CtlError::Msg("import-environment not implemented".into()));
-        }
-        "daemon-reload" => {
-            no_args(command)?;
-            C::UnitD(Ud::DaemonReload)
-        }
-        "soft-reboot" => {
-            no_args(command)?;
-            C::SysD(Sy::SoftReboot)
-        }
-        "exit" => {
-            no_args(command)?;
-            C::SysD(Sy::Exit)
-        }
-        "sqlite-vacuum" => {
-            no_args(command)?;
-            C::SysD(Sy::SqliteVacuum)
-        }
-        other => return Err(CtlError::Msg(format!("unknown command: {}", other))),
-    })
 }
 
 /// 主流程
@@ -494,8 +199,10 @@ async fn list_units_paged(stream: &mut crate::pa::SysdClient) -> Result<u8, CtlE
                     break;
                 }
             }
-            SdRes::Err(message) => return Err(CtlError::Msg(message)),
-            _ => return Err(CtlError::Msg("unexpected response from init".into())),
+            SdRes::Err(err) => return Err(CtlError::Msg(err.msg())),
+            _ => {
+                return Err(CtlError::Msg(t!("cli.unexpected_response").to_string()));
+            }
         }
     }
 
@@ -503,27 +210,5 @@ async fn list_units_paged(stream: &mut crate::pa::SysdClient) -> Result<u8, CtlE
     Ok(0)
 }
 
-/// 打印帮助
-fn print_help() {
-    println!("pm-sysd-ctl: pm-sysd-w 命令行工具 (类似 systemctl)");
-    println!();
-    println!("用法:");
-    println!("  pm-sysd-ctl [选项] <命令> [UNIT ...]");
-    println!();
-    println!("实例选项:");
-    println!("  --system        系统级实例");
-    println!("  --user          当前用户实例");
-    println!("  -M --machine=NAME  自定义实例");
-    println!();
-    println!("常用命令:");
-    println!("  list-units  start  stop  restart  status  enable  disable  is-enabled");
-    println!("  mask  unmask  get-default  set-default  daemon-reload  exit");
-    println!("  whoami  [PID]  查询 init 自身信息, 或按 pid 查 service");
-    println!();
-    println!("选项:");
-    println!("  --now           enable/disable 同时 start/stop");
-    println!("  --json          whoami 以单行 JSON 输出");
-    println!("  --wait          等待操作完成");
-    println!("  --no-block      不等待 (默认)");
-    println!("  -h --help       显示帮助");
-}
+#[cfg(test)]
+mod test;

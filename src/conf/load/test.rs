@@ -1,9 +1,18 @@
 //! conf::load 模块测试.
 
-use crate::conf::{Conf, ConfError, RestartPolicy, ServiceType, UnitType, limit::SysdLimit};
+use std::{collections::BTreeMap, time::Duration};
+
+use pm_tc::task::CheckEnv;
+
+use crate::conf::{
+    Conf, ConfError, RestartPolicy, SYSD_LOG_CLEAN_M_DEFAULT, SYSD_LOG_CLEAN_SIZE_S_DEFAULT,
+    SYSD_LOG_FILE_BYTE_DEFAULT, SYSD_LOG_RATE_LIMIT_BURST_N_DEFAULT,
+    SYSD_LOG_RATE_LIMIT_INTERVAL_S_DEFAULT, SYSD_LOG_RETENTION_M_DEFAULT,
+    SYSD_LOG_TOTAL_BYTE_DEFAULT, SYSD_LOG_TOTAL_BYTE_MIN, ServiceType, UnitType, limit::SysdLimit,
+};
 use crate::test::TempDir;
 
-use super::FsReader;
+use super::{FsChecker, FsReader, check_unit_size, is_supported_key};
 
 /// 使用默认限制加载配置 (测试辅助).
 fn load_conf(path: &str) -> Result<Conf, ConfError> {
@@ -50,6 +59,151 @@ fn conf_with_db_log_no_index(value: &str) -> String {
 
 [env]
 SYSD_DB_LOG_NO_INDEX = "{}"
+
+[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.ExecStart" = "bin"
+"#,
+        value
+    )
+}
+
+/// 带 `[env] SYSD_DB` 与 `[env] SYSD_DB_LOG` 的 配置.
+fn conf_with_db_and_log(db: &str, log: &str) -> String {
+    format!(
+        r#"pm_tc = 1
+
+[env]
+SYSD_DB = "{}"
+SYSD_DB_LOG = "{}"
+
+[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.ExecStart" = "bin"
+"#,
+        db, log
+    )
+}
+
+/// 带 `[env] SYSD_LOG_FILE_DIR` 的 配置.
+fn conf_with_log_file_dir(dir: &str) -> String {
+    format!(
+        r#"pm_tc = 1
+
+[env]
+SYSD_LOG_FILE_DIR = "{}"
+
+[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.ExecStart" = "bin"
+"#,
+        dir
+    )
+}
+
+/// 带 `[env] SYSD_LOG_FILE_BYTE` 的 配置.
+fn conf_with_log_file_byte(value: &str) -> String {
+    format!(
+        r#"pm_tc = 1
+
+[env]
+SYSD_LOG_FILE_BYTE = "{}"
+
+[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.ExecStart" = "bin"
+"#,
+        value
+    )
+}
+
+/// 带 `[env] SYSD_LOG_TOTAL_BYTE` 的 配置.
+fn conf_with_log_total_byte(value: &str) -> String {
+    format!(
+        r#"pm_tc = 1
+
+[env]
+SYSD_LOG_TOTAL_BYTE = "{}"
+
+[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.ExecStart" = "bin"
+"#,
+        value
+    )
+}
+
+/// 带 `[env] SYSD_LOG_CLEAN_M` 的 配置.
+fn conf_with_log_clean_interval(value: &str) -> String {
+    format!(
+        r#"pm_tc = 1
+
+[env]
+SYSD_LOG_CLEAN_M = "{}"
+
+[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.ExecStart" = "bin"
+"#,
+        value
+    )
+}
+
+/// 带 `[env] SYSD_LOG_CLEAN_SIZE_S` 的 配置.
+fn conf_with_log_clean_size(value: &str) -> String {
+    format!(
+        r#"pm_tc = 1
+
+[env]
+SYSD_LOG_CLEAN_SIZE_S = "{}"
+
+[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.ExecStart" = "bin"
+"#,
+        value
+    )
+}
+
+/// 带 `[env] SYSD_LOG_RETENTION_M` 的 配置.
+fn conf_with_log_retention(value: &str) -> String {
+    format!(
+        r#"pm_tc = 1
+
+[env]
+SYSD_LOG_RETENTION_M = "{}"
+
+[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.ExecStart" = "bin"
+"#,
+        value
+    )
+}
+
+/// 带 `[env] SYSD_LOG_RATE_LIMIT_INTERVAL_S` 的 配置.
+fn conf_with_log_rate_limit_interval(value: &str) -> String {
+    format!(
+        r#"pm_tc = 1
+
+[env]
+SYSD_LOG_RATE_LIMIT_INTERVAL_S = "{}"
+
+[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.ExecStart" = "bin"
+"#,
+        value
+    )
+}
+
+/// 带 `[env] SYSD_LOG_RATE_LIMIT_BURST_N` 的 配置.
+fn conf_with_log_rate_limit_burst(value: &str) -> String {
+    format!(
+        r#"pm_tc = 1
+
+[env]
+SYSD_LOG_RATE_LIMIT_BURST_N = "{}"
 
 [[t.sysd]]
 "env:Unit" = "a.service"
@@ -107,6 +261,11 @@ fn defaults() {
     assert_eq!(u.service.restart_sec, 1);
     assert_eq!(u.start_limit_interval_sec, 10);
     assert_eq!(u.start_limit_burst, 5);
+    assert_eq!(
+        u.log_rate_limit_interval_sec,
+        SYSD_LOG_RATE_LIMIT_INTERVAL_S_DEFAULT
+    );
+    assert_eq!(u.log_rate_limit_burst, SYSD_LOG_RATE_LIMIT_BURST_N_DEFAULT);
     assert_eq!(u.service.timeout_start_sec, 90);
     assert_eq!(u.service.timeout_stop_sec, 90);
     assert!(u.service.working_directory.is_none());
@@ -117,7 +276,22 @@ fn defaults() {
     assert!(u.install.wanted_by.is_empty());
     assert!(!u.win.create_no_window);
     assert!(conf.db_path.ends_with("pm_sysd_w_v1.db"));
+    assert!(conf.db_log_path.ends_with("pm_sysd_w_v1.log.db"));
     assert!(!conf.db_log_no_index);
+    assert!(conf.log_file_dir.is_none());
+    assert_eq!(conf.log_file_byte, SYSD_LOG_FILE_BYTE_DEFAULT);
+    assert_eq!(conf.log_total_byte, SYSD_LOG_TOTAL_BYTE_DEFAULT);
+    assert_eq!(conf.log_clean_interval, SYSD_LOG_CLEAN_M_DEFAULT);
+    assert_eq!(conf.log_clean_size_interval, SYSD_LOG_CLEAN_SIZE_S_DEFAULT);
+    assert_eq!(conf.log_retention, SYSD_LOG_RETENTION_M_DEFAULT);
+    assert_eq!(
+        conf.log_rate_limit_interval_sec,
+        SYSD_LOG_RATE_LIMIT_INTERVAL_S_DEFAULT
+    );
+    assert_eq!(
+        conf.log_rate_limit_burst,
+        SYSD_LOG_RATE_LIMIT_BURST_N_DEFAULT
+    );
 }
 
 #[test]
@@ -174,7 +348,40 @@ fn empty_conf() {
     let conf = load_conf(&path).unwrap();
     assert!(conf.units.is_empty());
     assert!(conf.db_path.ends_with("pm_sysd_w_v1.db"));
+    assert!(conf.db_log_path.ends_with("pm_sysd_w_v1.log.db"));
     assert!(!conf.db_log_no_index);
+    assert!(conf.log_file_dir.is_none());
+    assert_eq!(conf.log_file_byte, SYSD_LOG_FILE_BYTE_DEFAULT);
+    assert_eq!(conf.log_total_byte, SYSD_LOG_TOTAL_BYTE_DEFAULT);
+    assert_eq!(conf.log_clean_interval, SYSD_LOG_CLEAN_M_DEFAULT);
+    assert_eq!(conf.log_clean_size_interval, SYSD_LOG_CLEAN_SIZE_S_DEFAULT);
+    assert_eq!(conf.log_retention, SYSD_LOG_RETENTION_M_DEFAULT);
+    assert_eq!(
+        conf.log_rate_limit_interval_sec,
+        SYSD_LOG_RATE_LIMIT_INTERVAL_S_DEFAULT
+    );
+    assert_eq!(
+        conf.log_rate_limit_burst,
+        SYSD_LOG_RATE_LIMIT_BURST_N_DEFAULT
+    );
+}
+
+#[test]
+fn pm_tc_error_uses_friendly_message() {
+    let dir = TempDir::new("conf");
+    // 缺少 `pm_tc` 版本号, 触发 pm-tc 解析错误.
+    let path = write_conf(
+        &dir,
+        r#"[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.ExecStart" = "bin"
+"#,
+    );
+
+    let e = load_conf(&path).unwrap_err();
+    // 使用 pm-tc 友好错误显示 (带源位置), 而不是原始 `ConfError::*`.
+    assert!(e.to_string().starts_with("conf: ("));
+    assert!(!e.to_string().contains("ConfError::"));
 }
 
 #[test]
@@ -250,6 +457,42 @@ fn db_path_resolution() {
 }
 
 #[test]
+fn db_log_path_resolution() {
+    let dir = TempDir::new("conf");
+
+    // 默认: 相对主配置目录 的 pm_sysd_w_v1.log.db.
+    let default = write_conf(&dir, basic_conf());
+    assert!(
+        load_conf(&default)
+            .unwrap()
+            .db_log_path
+            .ends_with("pm_sysd_w_v1.log.db")
+    );
+
+    // 相对路径: 相对主配置目录.
+    let rel = write_conf(&dir, &conf_with_db_and_log("a.db", "sub/log.db"));
+    let rp = load_conf(&rel).unwrap().db_log_path;
+    assert!(rp.ends_with("log.db"));
+    assert!(rp.contains("sub"));
+
+    // 绝对路径: 原样保留.
+    #[cfg(target_os = "windows")]
+    let abs = "C:/pm_sysd_w_test_abs.log.db";
+    #[cfg(not(target_os = "windows"))]
+    let abs = "/pm_sysd_w_test_abs.log.db";
+    let ab = write_conf(&dir, &conf_with_db_and_log("/pm_sysd_w_test_abs.db", abs));
+    assert_eq!(load_conf(&ab).unwrap().db_log_path, abs);
+}
+
+#[test]
+fn db_and_db_log_same_file_error() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(&dir, &conf_with_db_and_log("same.db", "same.db"));
+    let e = load_conf(&path).unwrap_err();
+    assert!(e.to_string().contains("must be different files"));
+}
+
+#[test]
 fn db_log_no_index_default_and_values() {
     let dir = TempDir::new("conf");
 
@@ -272,6 +515,340 @@ fn db_log_no_index_bad_value() {
     let path = write_conf(&dir, &conf_with_db_log_no_index("yes"));
     let e = load_conf(&path).unwrap_err();
     assert!(e.to_string().contains("SYSD_DB_LOG_NO_INDEX"));
+}
+
+#[test]
+fn log_file_dir_default_and_resolution() {
+    let dir = TempDir::new("conf");
+
+    // 缺省为 None.
+    let default = write_conf(&dir, basic_conf());
+    assert!(load_conf(&default).unwrap().log_file_dir.is_none());
+
+    // 相对路径: 相对主配置目录.
+    let rel = write_conf(&dir, &conf_with_log_file_dir("sub/logs"));
+    let rp = load_conf(&rel).unwrap().log_file_dir.unwrap();
+    assert!(rp.ends_with("logs"));
+    assert!(rp.contains("sub"));
+
+    // 绝对路径: 原样保留.
+    #[cfg(target_os = "windows")]
+    let abs = "C:/pm_sysd_w_test_logs";
+    #[cfg(not(target_os = "windows"))]
+    let abs = "/pm_sysd_w_test_logs";
+    let ab = write_conf(&dir, &conf_with_log_file_dir(abs));
+    assert_eq!(load_conf(&ab).unwrap().log_file_dir.as_deref(), Some(abs));
+}
+
+#[test]
+fn log_file_dir_empty_means_disabled() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(&dir, &conf_with_log_file_dir(""));
+    assert!(load_conf(&path).unwrap().log_file_dir.is_none());
+}
+
+#[test]
+fn log_file_byte_default_and_value() {
+    let dir = TempDir::new("conf");
+
+    // 缺省为 100 MB.
+    let default = write_conf(&dir, basic_conf());
+    assert_eq!(
+        load_conf(&default).unwrap().log_file_byte,
+        SYSD_LOG_FILE_BYTE_DEFAULT
+    );
+
+    // 自定义合法值.
+    let custom = write_conf(&dir, &conf_with_log_file_byte("1048576"));
+    assert_eq!(load_conf(&custom).unwrap().log_file_byte, 1048576);
+}
+
+#[test]
+fn log_file_byte_too_large() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(&dir, &conf_with_log_file_byte("4294967297"));
+    let e = load_conf(&path).unwrap_err();
+    assert!(e.to_string().contains("SYSD_LOG_FILE_BYTE"));
+}
+
+#[test]
+fn log_file_byte_max_allowed() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(&dir, &conf_with_log_file_byte("4294967296"));
+    assert_eq!(
+        load_conf(&path).unwrap().log_file_byte,
+        crate::logd::LOG_FILE_MAX_BYTE
+    );
+}
+
+#[test]
+fn log_file_byte_invalid() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(&dir, &conf_with_log_file_byte("abc"));
+    let e = load_conf(&path).unwrap_err();
+    assert!(e.to_string().contains("SYSD_LOG_FILE_BYTE"));
+}
+
+#[test]
+fn log_total_byte_default_and_value() {
+    let dir = TempDir::new("conf");
+
+    // 缺省为 2 GB.
+    let default = write_conf(&dir, basic_conf());
+    assert_eq!(
+        load_conf(&default).unwrap().log_total_byte,
+        SYSD_LOG_TOTAL_BYTE_DEFAULT
+    );
+
+    // 自定义合法值 (下限).
+    let custom = write_conf(
+        &dir,
+        &conf_with_log_total_byte(&SYSD_LOG_TOTAL_BYTE_MIN.to_string()),
+    );
+    assert_eq!(
+        load_conf(&custom).unwrap().log_total_byte,
+        SYSD_LOG_TOTAL_BYTE_MIN
+    );
+}
+
+#[test]
+fn log_total_byte_too_small() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(
+        &dir,
+        &conf_with_log_total_byte(&(SYSD_LOG_TOTAL_BYTE_MIN - 1).to_string()),
+    );
+    let e = load_conf(&path).unwrap_err();
+    assert!(e.to_string().contains("SYSD_LOG_TOTAL_BYTE"));
+}
+
+#[test]
+fn log_total_byte_invalid() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(&dir, &conf_with_log_total_byte("abc"));
+    let e = load_conf(&path).unwrap_err();
+    assert!(e.to_string().contains("SYSD_LOG_TOTAL_BYTE"));
+}
+
+#[test]
+fn log_clean_interval_default_and_value() {
+    let dir = TempDir::new("conf");
+
+    // 缺省为 60 分钟.
+    let default = write_conf(&dir, basic_conf());
+    assert_eq!(
+        load_conf(&default).unwrap().log_clean_interval,
+        SYSD_LOG_CLEAN_M_DEFAULT
+    );
+
+    // 自定义合法值 (分钟).
+    let custom = write_conf(&dir, &conf_with_log_clean_interval("2"));
+    assert_eq!(
+        load_conf(&custom).unwrap().log_clean_interval,
+        Duration::from_secs(120)
+    );
+}
+
+#[test]
+fn log_clean_interval_invalid() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(&dir, &conf_with_log_clean_interval("abc"));
+    let e = load_conf(&path).unwrap_err();
+    assert!(e.to_string().contains("SYSD_LOG_CLEAN_M"));
+}
+
+#[test]
+fn log_clean_size_default_and_value() {
+    let dir = TempDir::new("conf");
+
+    // 缺省为 600 秒 (10 分钟).
+    let default = write_conf(&dir, basic_conf());
+    assert_eq!(
+        load_conf(&default).unwrap().log_clean_size_interval,
+        SYSD_LOG_CLEAN_SIZE_S_DEFAULT
+    );
+
+    // 自定义合法值 (秒).
+    let custom = write_conf(&dir, &conf_with_log_clean_size("30"));
+    assert_eq!(
+        load_conf(&custom).unwrap().log_clean_size_interval,
+        Duration::from_secs(30)
+    );
+}
+
+#[test]
+fn log_clean_size_invalid() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(&dir, &conf_with_log_clean_size("abc"));
+    let e = load_conf(&path).unwrap_err();
+    assert!(e.to_string().contains("SYSD_LOG_CLEAN_SIZE_S"));
+}
+
+#[test]
+fn log_retention_default_and_value() {
+    let dir = TempDir::new("conf");
+
+    // 缺省为 4320 分钟 (72 小时).
+    let default = write_conf(&dir, basic_conf());
+    assert_eq!(
+        load_conf(&default).unwrap().log_retention,
+        SYSD_LOG_RETENTION_M_DEFAULT
+    );
+
+    // 自定义合法值 (分钟).
+    let custom = write_conf(&dir, &conf_with_log_retention("3"));
+    assert_eq!(
+        load_conf(&custom).unwrap().log_retention,
+        Duration::from_secs(180)
+    );
+}
+
+#[test]
+fn log_retention_invalid() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(&dir, &conf_with_log_retention("abc"));
+    let e = load_conf(&path).unwrap_err();
+    assert!(e.to_string().contains("SYSD_LOG_RETENTION_M"));
+}
+
+#[test]
+fn log_rate_limit_default_and_value() {
+    let dir = TempDir::new("conf");
+
+    // 缺省为 30 秒 / 10000 条.
+    let default = write_conf(&dir, basic_conf());
+    let c = load_conf(&default).unwrap();
+    assert_eq!(
+        c.log_rate_limit_interval_sec,
+        SYSD_LOG_RATE_LIMIT_INTERVAL_S_DEFAULT
+    );
+    assert_eq!(c.log_rate_limit_burst, SYSD_LOG_RATE_LIMIT_BURST_N_DEFAULT);
+
+    // 自定义合法值.
+    let i = write_conf(&dir, &conf_with_log_rate_limit_interval("60"));
+    assert_eq!(load_conf(&i).unwrap().log_rate_limit_interval_sec, 60);
+    let b = write_conf(&dir, &conf_with_log_rate_limit_burst("200"));
+    assert_eq!(load_conf(&b).unwrap().log_rate_limit_burst, 200);
+}
+
+#[test]
+fn log_rate_limit_invalid() {
+    let dir = TempDir::new("conf");
+
+    let i = write_conf(&dir, &conf_with_log_rate_limit_interval("abc"));
+    let e = load_conf(&i).unwrap_err();
+    assert!(e.to_string().contains("SYSD_LOG_RATE_LIMIT_INTERVAL_S"));
+
+    let b = write_conf(&dir, &conf_with_log_rate_limit_burst("-1"));
+    let e = load_conf(&b).unwrap_err();
+    assert!(e.to_string().contains("SYSD_LOG_RATE_LIMIT_BURST_N"));
+}
+
+#[test]
+fn unit_log_rate_limit_defaults_from_env() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(
+        &dir,
+        r#"pm_tc = 1
+
+[env]
+SYSD_LOG_RATE_LIMIT_INTERVAL_S = "60"
+SYSD_LOG_RATE_LIMIT_BURST_N = "200"
+
+[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.ExecStart" = "bin"
+"#,
+    );
+
+    // unit 未指定时, 沿用 `[env]` 中的全局默认值.
+    let c = load_conf(&path).unwrap();
+    assert_eq!(c.units[0].log_rate_limit_interval_sec, 60);
+    assert_eq!(c.units[0].log_rate_limit_burst, 200);
+}
+
+#[test]
+fn unit_log_rate_limit_values() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(
+        &dir,
+        r#"pm_tc = 1
+
+[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.ExecStart" = "bin"
+"env:Service.LogRateLimitIntervalSec" = "5"
+"env:Service.LogRateLimitBurst" = "8"
+"#,
+    );
+
+    let c = load_conf(&path).unwrap();
+    assert_eq!(c.units[0].log_rate_limit_interval_sec, 5);
+    assert_eq!(c.units[0].log_rate_limit_burst, 8);
+    // 已支持 的字段 不产生 警告.
+    assert!(
+        !c.warnings
+            .iter()
+            .any(|w| w.contains("LogRateLimitIntervalSec") || w.contains("LogRateLimitBurst"))
+    );
+}
+
+#[test]
+fn unit_log_rate_limit_invalid() {
+    let dir = TempDir::new("conf");
+
+    let i = write_conf(
+        &dir,
+        r#"pm_tc = 1
+
+[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.ExecStart" = "bin"
+"env:Service.LogRateLimitIntervalSec" = "abc"
+"#,
+    );
+    let e = load_conf(&i).unwrap_err();
+    assert!(e.to_string().contains("LogRateLimitIntervalSec"));
+
+    let b = write_conf(
+        &dir,
+        r#"pm_tc = 1
+
+[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.ExecStart" = "bin"
+"env:Service.LogRateLimitBurst" = "-1"
+"#,
+    );
+    let e = load_conf(&b).unwrap_err();
+    assert!(e.to_string().contains("LogRateLimitBurst"));
+}
+
+#[test]
+fn unit_log_rate_limit_no_multi_line() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(
+        &dir,
+        r#"pm_tc = 1
+
+[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.ExecStart" = "bin"
+"env:Service.LogRateLimitIntervalSec.1" = "5"
+"#,
+    );
+
+    // 不支持多行语法: 带后缀的 key 视为不支持并产生警告.
+    let c = load_conf(&path).unwrap();
+    assert!(
+        c.warnings
+            .iter()
+            .any(|w| w.contains("Service.LogRateLimitIntervalSec.1"))
+    );
+    assert_eq!(
+        c.units[0].log_rate_limit_interval_sec,
+        SYSD_LOG_RATE_LIMIT_INTERVAL_S_DEFAULT
+    );
 }
 
 #[test]
@@ -430,6 +1007,79 @@ fn oneshot_exec_stop_only_with_remain_after_exit() {
 }
 
 #[test]
+fn multiple_exec_start_requires_oneshot() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(
+        &dir,
+        r#"pm_tc = 1
+
+[[t.sysd]]
+"env:Unit" = "bad.service"
+"env:Service.Type" = "simple"
+"env:Service.ExecStart" = "bin-a"
+"env:Service.ExecStart.1" = "bin-b"
+"#,
+    );
+    let e = load_conf(&path).unwrap_err();
+    assert!(e.to_string().contains("more than one ExecStart"));
+}
+
+#[test]
+fn oneshot_allows_multiple_exec_start() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(
+        &dir,
+        r#"pm_tc = 1
+
+[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.Type" = "oneshot"
+"env:Service.RemainAfterExit" = "yes"
+"env:Service.ExecStart" = "bin-a"
+"env:Service.ExecStart.1" = "bin-b"
+"#,
+    );
+    let conf = load_conf(&path).unwrap();
+    assert_eq!(conf.units[0].service.exec_start.len(), 2);
+}
+
+#[test]
+fn oneshot_rejects_restart_always() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(
+        &dir,
+        r#"pm_tc = 1
+
+[[t.sysd]]
+"env:Unit" = "bad.service"
+"env:Service.Type" = "oneshot"
+"env:Service.ExecStart" = "bin"
+"env:Service.Restart" = "always"
+"#,
+    );
+    let e = load_conf(&path).unwrap_err();
+    assert!(e.to_string().contains("Restart=always is not allowed"));
+}
+
+#[test]
+fn oneshot_allows_restart_on_failure() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(
+        &dir,
+        r#"pm_tc = 1
+
+[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.Type" = "oneshot"
+"env:Service.ExecStart" = "bin"
+"env:Service.Restart" = "on-failure"
+"#,
+    );
+    let conf = load_conf(&path).unwrap();
+    assert_eq!(conf.units[0].service.restart, RestartPolicy::OnFailure);
+}
+
+#[test]
 fn multi_line_exec_commands() {
     let dir = TempDir::new("conf");
     let path = write_conf(
@@ -438,6 +1088,7 @@ fn multi_line_exec_commands() {
 
 [[t.sysd]]
 "env:Unit" = "a.service"
+"env:Service.Type" = "oneshot"
 "env:Service.ExecStart" = "bin-a --x"
 "env:Service.ExecStart.1" = "bin-b"
 "env:Service.ExecStop.2" = "stop-b"
@@ -967,4 +1618,129 @@ fn conf_total_size_exact_ok() {
     let text = r.read(&p).unwrap();
     assert_eq!(text, "1234");
     assert_eq!(r.total, 4);
+}
+
+#[test]
+fn is_supported_key_cases() {
+    assert!(is_supported_key("Unit.Description"));
+    assert!(is_supported_key("Service.ExecStart"));
+    assert!(is_supported_key("Service.ExecStart.1"));
+    assert!(is_supported_key("Service.Environment.10"));
+    assert!(is_supported_key("Install.WantedBy.2"));
+    assert!(is_supported_key("Service.LogRateLimitIntervalSec"));
+    assert!(is_supported_key("Service.LogRateLimitBurst"));
+    assert!(!is_supported_key("Service.LogRateLimitIntervalSec.1"));
+    assert!(!is_supported_key("Service.LogRateLimitBurst.1"));
+    assert!(!is_supported_key("Service.ExecStartX"));
+    assert!(!is_supported_key("Service.ExecStopX"));
+    assert!(!is_supported_key("Other.Key"));
+    assert!(!is_supported_key("Service"));
+}
+
+#[test]
+fn check_unit_size_key_limit() {
+    let limit = SysdLimit {
+        unit_key_byte: 5,
+        ..SysdLimit::default()
+    };
+    let env = BTreeMap::from([("Service.ExecStart".to_string(), "bin".to_string())]);
+    let e = check_unit_size(&env, &limit).unwrap_err();
+    assert!(e.to_string().contains("exceeds 5 bytes"));
+}
+
+#[test]
+fn check_unit_size_value_limit() {
+    let limit = SysdLimit {
+        unit_value_byte: 3,
+        ..SysdLimit::default()
+    };
+    let env = BTreeMap::from([("Service.ExecStart".to_string(), "1234".to_string())]);
+    let e = check_unit_size(&env, &limit).unwrap_err();
+    assert!(e.to_string().contains("exceeds 3 bytes"));
+}
+
+#[test]
+fn check_unit_size_total_limit() {
+    let limit = SysdLimit {
+        unit_key_byte: 100,
+        unit_value_byte: 100,
+        unit_total_byte: 10,
+        ..SysdLimit::default()
+    };
+    let env = BTreeMap::from([
+        ("Service.ExecStart".to_string(), "12345".to_string()),
+        ("Service.ExecStop".to_string(), "6789".to_string()),
+    ]);
+    let e = check_unit_size(&env, &limit).unwrap_err();
+    assert!(e.to_string().contains("unit config total size"));
+}
+
+#[test]
+fn check_unit_size_ok() {
+    let env = BTreeMap::from([("Service.ExecStart".to_string(), "bin".to_string())]);
+    assert!(check_unit_size(&env, &SysdLimit::default()).is_ok());
+}
+
+#[test]
+fn fs_reader_multi_file_total() {
+    use pm_tc::conf::ReadConfFile;
+
+    let dir = TempDir::new("conf");
+    let p1 = dir.path().join("a.toml");
+    let p2 = dir.path().join("b.toml");
+    let p3 = dir.path().join("c.toml");
+    std::fs::write(&p1, "abc").unwrap();
+    std::fs::write(&p2, "de").unwrap();
+    std::fs::write(&p3, "f").unwrap();
+
+    let p1 = p1.to_string_lossy().into_owned();
+    let p2 = p2.to_string_lossy().into_owned();
+    let p3 = p3.to_string_lossy().into_owned();
+
+    let mut r = FsReader { total: 0, limit: 5 };
+    assert_eq!(r.read(&p1).unwrap(), "abc");
+    assert_eq!(r.read(&p2).unwrap(), "de");
+    assert_eq!(r.total, 5);
+
+    let e = r.read(&p3).unwrap_err();
+    assert!(e.to_string().contains("total size"));
+}
+
+#[test]
+fn fs_reader_non_utf8() {
+    use pm_tc::conf::ReadConfFile;
+
+    let dir = TempDir::new("conf");
+    let path = dir.path().join("a.toml");
+    std::fs::write(&path, [0xffu8, 0xfe]).unwrap();
+
+    let path = path.to_string_lossy().into_owned();
+    let mut r = FsReader {
+        total: 0,
+        limit: 100,
+    };
+    let e = r.read(&path).unwrap_err();
+    assert!(e.to_string().contains("utf-8"));
+}
+
+#[test]
+fn fs_checker_file_exist() {
+    let dir = TempDir::new("conf");
+    let path = dir.path().join("a.toml");
+    std::fs::write(&path, "x").unwrap();
+
+    let path = path.to_string_lossy().into_owned();
+    let mut c = FsChecker;
+    assert!(c.file_exist(&path).unwrap());
+
+    let missing = dir.path().join("missing.toml");
+    let missing = missing.to_string_lossy().into_owned();
+    assert!(!c.file_exist(&missing).unwrap());
+}
+
+#[test]
+fn fs_checker_file_read_unsupported() {
+    let mut c = FsChecker;
+    let e = c.file_read("x").unwrap_err();
+    assert!(e.to_string().contains("not supported"));
 }

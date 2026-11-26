@@ -22,23 +22,23 @@ fn temp_base() -> PathBuf {
     env::temp_dir()
 }
 
-/// 自动清理 的 临时目录 (RAII guard).
+/// 自动清理的临时目录 (RAII guard)
 ///
-/// 位于 系统临时目录; `Drop` 时 递归删除 整个目录 (正常结束 与 panic 展开 都会触发),
-/// 从而 避免 对系统留下 永久副作用.
+/// 位于系统临时目录, `Drop` 时递归删除整个目录 (正常结束与 panic 展开都会触发),
+/// 从而避免对系统留下永久副作用.
 pub struct TempDir {
     path: PathBuf,
 }
 
 impl TempDir {
-    /// 在 系统临时目录 中 新建一个 唯一 子目录.
+    /// 在系统临时目录中新建一个唯一目录
     pub fn new(prefix: &str) -> Self {
         let path = temp_base().join(format!("pm_sysd_w_{}_{}_{}", prefix, process::id(), uid()));
         fs::create_dir_all(&path).unwrap();
         Self { path }
     }
 
-    /// 目录 路径.
+    /// 目录路径
     pub fn path(&self) -> &Path {
         &self.path
     }

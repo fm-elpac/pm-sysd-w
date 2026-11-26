@@ -103,9 +103,7 @@ pub fn is_service() -> bool {
 /// - `Err(e)`: 分发失败.
 pub fn run_dispatcher(service_name: &str, body: ServiceBody) -> Result<bool, PwError> {
     if BODY.set(body).is_err() {
-        return Err(PwError::Msg(
-            "service dispatcher already initialized".into(),
-        ));
+        return Err(PwError::Msg(t!("p_w.dispatcher_initialized").to_string()));
     }
     u::dispatch(service_name)
 }

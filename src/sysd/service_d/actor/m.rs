@@ -1,6 +1,6 @@
 //! ServiceD actor 消息类型.
 
-use std::fmt;
+use std::{collections::HashMap, fmt};
 
 use serde::{Serialize, Serializer, ser::SerializeStructVariant};
 use tokio::sync::oneshot;
@@ -8,6 +8,7 @@ use tokio::sync::oneshot;
 use crate::{
     conf::Unit,
     jsonl::SdRes,
+    logd::LogUnitSender,
     sysd::{
         SysdError,
         service_d::ServiceCmdUnit,
@@ -20,10 +21,16 @@ use crate::{
 ///
 /// 每条消息自带 oneshot 回执, 由调用方构造.
 pub enum ServiceDM {
-    /// 单个 unit 操作, 回执为 `SdRes`
-    Unit(ServiceCmdUnit, oneshot::Sender<SdRes>),
-    /// 批量启动 (default.target), 回执为命令结果
-    StartMany(Vec<(String, Unit)>, oneshot::Sender<Result<(), SysdError>>),
+    /// 单个 unit 操作, 附带此 unit 的日志写入入口 (由 UnitD 转发时提供),
+    /// 回执为 `SdRes`
+    Unit(ServiceCmdUnit, LogUnitSender, oneshot::Sender<SdRes>),
+    /// 批量启动 (default.target), 附带各 unit 的日志写入入口 (由 UnitD 提供),
+    /// 回执为命令结果
+    StartMany(
+        Vec<(String, Unit)>,
+        HashMap<String, LogUnitSender>,
+        oneshot::Sender<Result<(), SysdError>>,
+    ),
     /// 停止所有 service 并退出, 回执为命令结果
     Exit(oneshot::Sender<Result<(), SysdError>>),
     /// 查询 active / sub 状态
@@ -80,8 +87,8 @@ pub enum M {
 impl fmt::Debug for ServiceDM {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unit(cmd, _) => f.debug_tuple("Unit").field(cmd).finish(),
-            Self::StartMany(services, _) => f.debug_tuple("StartMany").field(services).finish(),
+            Self::Unit(cmd, _, _) => f.debug_tuple("Unit").field(cmd).finish(),
+            Self::StartMany(services, _, _) => f.debug_tuple("StartMany").field(services).finish(),
             Self::Exit(_) => f.write_str("Exit"),
             Self::QueryState { name, .. } => {
                 f.debug_struct("QueryState").field("name", name).finish()
@@ -130,8 +137,10 @@ impl Serialize for ServiceDM {
         S: Serializer,
     {
         match self {
-            Self::Unit(cmd, _) => serializer.serialize_newtype_variant("ServiceDM", 0, "Unit", cmd),
-            Self::StartMany(services, _) => {
+            Self::Unit(cmd, _, _) => {
+                serializer.serialize_newtype_variant("ServiceDM", 0, "Unit", cmd)
+            }
+            Self::StartMany(services, _, _) => {
                 serializer.serialize_newtype_variant("ServiceDM", 1, "StartMany", services)
             }
             Self::Exit(_) => serializer.serialize_unit_variant("ServiceDM", 2, "Exit"),

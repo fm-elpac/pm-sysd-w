@@ -45,7 +45,7 @@ impl TextDecoder {
                 } else if e.error_len().is_some() {
                     // 解码失败: 返回错误前丢弃所有数据, 避免内部缓冲区膨胀
                     self.pending.clear();
-                    Err(PuError::Msg(format!("invalid utf-8: {}", e)))
+                    Err(PuError::Msg(t!("p_u.invalid_utf8", err = e).to_string()))
                 } else {
                     // 整个缓冲区是不完整字符的前缀, 全部保留待后续输入
                     self.pending = data;
@@ -65,7 +65,12 @@ impl TextDecoder {
         }
         match str::from_utf8(&data) {
             Ok(s) => Ok(s.to_string()),
-            Err(e) => Err(PuError::Msg(format!("invalid utf-8 at end: {}", e))),
+            Err(e) => Err(PuError::Msg(
+                t!("p_u.invalid_utf8_at_end", err = e).to_string(),
+            )),
         }
     }
 }
+
+#[cfg(test)]
+mod test;

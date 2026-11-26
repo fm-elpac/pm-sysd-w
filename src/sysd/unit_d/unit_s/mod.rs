@@ -44,7 +44,7 @@ impl UnitEntry {
         &self.conf
     }
 
-    /// `Install.WantedBy` (决定该 unit 是否可 enable).
+    /// `Install.WantedBy` (决定此 unit 是否可 enable).
     ///
     /// TODO: sysd 暂只支持一个 WantedBy, 多行语法只取第一个.
     fn wanted_by(&self) -> Option<&str> {
@@ -205,7 +205,7 @@ impl UnitS {
             .collect()
     }
 
-    /// 应该随指定 target 启动的 unit 名称 (已 enable 且未 mask, `WantedBy` 匹配)
+    /// 应随指定 target 启动的 unit 名称 (已 enable 且未 mask, `WantedBy` 匹配)
     pub fn target_units(&self, target: &str) -> Vec<String> {
         let mut out = Vec::new();
         for name in self.current.keys() {

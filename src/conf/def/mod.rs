@@ -1,16 +1,64 @@
 //! 配置数据类型 (unit / service / install / win / 加载结果).
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
+
+/// `SYSD_LOG_FILE_BYTE` 默认值 (100 MB)
+pub const SYSD_LOG_FILE_BYTE_DEFAULT: u64 = 100 * 1024 * 1024;
+
+/// `SYSD_LOG_CLEAN_M` 默认值 (60 分钟)
+pub const SYSD_LOG_CLEAN_M_DEFAULT: Duration = Duration::from_secs(60 * 60);
+
+/// `SYSD_LOG_CLEAN_SIZE_S` 默认值 (600 秒, 即 10 分钟)
+pub const SYSD_LOG_CLEAN_SIZE_S_DEFAULT: Duration = Duration::from_secs(600);
+
+/// `SYSD_LOG_RETENTION_M` 默认值 (4320 分钟, 即 72 小时)
+pub const SYSD_LOG_RETENTION_M_DEFAULT: Duration = Duration::from_secs(4320 * 60);
+
+/// `SYSD_LOG_TOTAL_BYTE` 默认值 (2 GB)
+pub const SYSD_LOG_TOTAL_BYTE_DEFAULT: u64 = 2 * 1024 * 1024 * 1024;
+
+/// `SYSD_LOG_TOTAL_BYTE` 最小允许值 (4 MB)
+pub const SYSD_LOG_TOTAL_BYTE_MIN: u64 = 4 * 1024 * 1024;
+
+/// `SYSD_LOG_RATE_LIMIT_INTERVAL_S` 默认值 (30 秒)
+pub const SYSD_LOG_RATE_LIMIT_INTERVAL_S_DEFAULT: u32 = 30;
+
+/// `SYSD_LOG_RATE_LIMIT_BURST_N` 默认值 (10000 条)
+pub const SYSD_LOG_RATE_LIMIT_BURST_N_DEFAULT: u32 = 10000;
 
 /// 加载配置文件得到的结果
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conf {
     /// 所有 unit (service) 配置
     pub units: Vec<Unit>,
-    /// sqlite 数据库路径 (绝对路径)
+    /// 主数据库路径 (绝对路径, 对应 `[env] SYSD_DB`)
     pub db_path: String,
+    /// 日志数据库路径 (绝对路径, 对应 `[env] SYSD_DB_LOG`)
+    pub db_log_path: String,
     /// 日志表是否不创建索引 (对应 `[env] SYSD_DB_LOG_NO_INDEX`)
     pub db_log_no_index: bool,
+    /// 日志文件目录 (绝对路径, 对应 `[env] SYSD_LOG_FILE_DIR`)
+    ///
+    /// 设置后禁用日志数据库, 改用日志文件模式.
+    pub log_file_dir: Option<String>,
+    /// 单个日志文件最大大小 (字节, 对应 `[env] SYSD_LOG_FILE_BYTE`)
+    pub log_file_byte: u64,
+    /// 存储的日志数据总大小 (字节, 对应 `[env] SYSD_LOG_TOTAL_BYTE`)
+    pub log_total_byte: u64,
+    /// 日志自动清理间隔 (对应 `[env] SYSD_LOG_CLEAN_M`)
+    pub log_clean_interval: Duration,
+    /// 日志数据大小检查间隔 (对应 `[env] SYSD_LOG_CLEAN_SIZE_S`).
+    ///
+    /// 每次检查只在日志数据总大小超过 `log_total_byte` 时触发清理.
+    pub log_clean_size_interval: Duration,
+    /// 日志保留时长 (对应 `[env] SYSD_LOG_RETENTION_M`)
+    pub log_retention: Duration,
+    /// 日志限流时间窗口 (秒, 对应 `[env] SYSD_LOG_RATE_LIMIT_INTERVAL_S`)
+    pub log_rate_limit_interval_sec: u32,
+    /// 日志限流次数 (对应 `[env] SYSD_LOG_RATE_LIMIT_BURST_N`)
+    pub log_rate_limit_burst: u32,
     /// 加载时产生的警告:
     /// 不支持的 `Unit.` / `Service.` / `Install.` / `Timer.` / `Win.` 前缀 key.
     /// 由调用方通过 `warn!()` 输出并写入日志.
@@ -30,6 +78,10 @@ pub struct Unit {
     pub start_limit_interval_sec: u32,
     /// 启动限流次数
     pub start_limit_burst: u32,
+    /// 日志限流时间窗口 (秒, 对应 `Service.LogRateLimitIntervalSec`)
+    pub log_rate_limit_interval_sec: u32,
+    /// 日志限流次数 (对应 `Service.LogRateLimitBurst`)
+    pub log_rate_limit_burst: u32,
     /// `[Service]` 节
     pub service: Service,
     /// `[Install]` 节
@@ -137,7 +189,7 @@ impl RestartPolicy {
 /// `[Install]` 节
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Install {
-    /// 所属 target (支持 `多行语法`, 已去重. 显式设置后该 unit 才可 enable)
+    /// 所属 target (支持 `多行语法`, 已去重. 显式设置后此 unit 才可 enable)
     pub wanted_by: Vec<String>,
 }
 

@@ -9,6 +9,8 @@
 //!
 //! 状态机不接触 `oneshot::Sender`, 回执由 UnitD actor 在执行动作时注入/发送.
 
+use std::time::Duration;
+
 use serde::Serialize;
 
 use log::trace;
@@ -17,8 +19,9 @@ use crate::{
     conf::{Unit, UnitType},
     jsonl::{
         SdReq, SdReqUnit, SdReqUnitOp, SdReqUnitOpRO, SdReqUnitRO, SdReqUnitd, SdReqUnitdRO, SdRes,
-        SdResPage,
+        SdResErr, SdResPage,
     },
+    logd::{LEVEL_INFO, LEVEL_WARN},
     sysd::{SysdError, TARGET_DEFAULT, TARGET_EXIT, reload::ReloadR, service_d::ServiceCmdUnit},
     sysu::{DaemonSta, EnableSta, LoadSta},
 };
@@ -34,7 +37,7 @@ pub use io::{PendingWrite, SmInput, SmOutput, WriteUnit};
 
 /// UnitD 状态机.
 ///
-/// 状态机的 `pub fn` 应该尽量少 (尽量避免直接读取状态机内部状态).
+/// 状态机的 `pub fn` 应尽量少 (尽量避免直接读取状态机内部状态).
 #[derive(Debug, Clone, Serialize)]
 pub struct Sm {
     /// 状态: unit 配置与 enable/mask 持久状态
@@ -83,6 +86,22 @@ impl Sm {
         self.busy
     }
 
+    /// 读取一个 unit 的日志限速参数.
+    ///
+    /// unit 不存在时返回不限速 (`Duration::ZERO`, `0`).
+    ///
+    /// TODO: UnitD 对 LogUnit 的管理问题, 目前只有 unit 首次加载时生效,
+    /// 后续 daemon-reload 不会更新已创建的 LogUnit 的限速参数.
+    pub fn unit_log_rate_limit(&self, name: &str) -> (Duration, u32) {
+        match self.units.get(name) {
+            Some(u) => (
+                Duration::from_secs(u.log_rate_limit_interval_sec as u64),
+                u.log_rate_limit_burst,
+            ),
+            None => (Duration::ZERO, 0),
+        }
+    }
+
     /// 状态机主要处理逻辑 (入口)
     pub fn t(&mut self, input: SmInput) -> Vec<SmOutput> {
         trace!("in {:?}", input);
@@ -97,7 +116,7 @@ impl Sm {
             SmInput::SdReq(req) => {
                 if is_self_serial(&req) {
                     if self.exiting {
-                        vec![res_err("unitd exiting")]
+                        vec![res_err(t!("sysd.unitd_exiting").to_string())]
                     } else if self.busy {
                         vec![SmOutput::Wait]
                     } else {
@@ -175,13 +194,14 @@ impl Sm {
         let mut a = Vec::new();
         for w in &conf.warnings {
             a.push(SmOutput::Log {
-                level: "warn",
+                level: LEVEL_WARN,
                 unit: None,
                 msg: w.clone(),
             });
         }
+        // 写入日志 (数据库) 的状态词, 不做 i18n
         a.push(SmOutput::Log {
-            level: "info",
+            level: LEVEL_INFO,
             unit: None,
             msg: "daemon-reload".to_string(),
         });
@@ -191,7 +211,7 @@ impl Sm {
 
     /// 处理 daemon-reload 加载失败
     fn handle_reload_err(&mut self, e: String) -> Vec<SmOutput> {
-        vec![SmOutput::Reply(SdRes::Err(e))]
+        vec![SmOutput::Reply(SdRes::Err(SdResErr::M(e)))]
     }
 
     /// 处理数据库写入完成 (enable / mask 持久化结果)
@@ -201,7 +221,7 @@ impl Sm {
         pending: PendingWrite,
     ) -> Vec<SmOutput> {
         if let Err(e) = result {
-            return vec![SmOutput::Reply(SdRes::Err(e.to_string()))];
+            return vec![SmOutput::Reply(SdRes::Err(SdResErr::M(e.to_string())))];
         }
 
         match pending {
@@ -264,12 +284,12 @@ impl Sm {
                 Some(pid) => vec![SmOutput::QueryService(QueryReq {
                     kind: QueryKind::Whoami { pid },
                 })],
-                // 无 pid 的 whoami 由 SysD 直接回复, 不应到达 UnitD.
-                None => vec![res_err("whoami without pid")],
+                // 无 pid 的 whoami 由 server::route 直接回复, 不应到达 UnitD
+                None => vec![res_err(t!("sysd.whoami_without_pid").to_string())],
             },
             // 不支持其余请求
             _ => {
-                vec![res_err("unsupported request")]
+                vec![res_err(t!("sysd.unsupported_request").to_string())]
             }
         }
     }
@@ -308,6 +328,7 @@ impl Sm {
                     })]
                 }
             }
+            // TODO 占位: 功能未实现, 不做 i18n
             SdReqUnitdRO::ShowEnvironment => vec![res_err("TODO")],
         }
     }
@@ -316,7 +337,9 @@ impl Sm {
         match req {
             SdReqUnitd::SetDefault { target } => {
                 if target != TARGET_DEFAULT {
-                    vec![res_err(format!("unknown target `{}`", target))]
+                    vec![res_err(
+                        t!("sysd.unknown_target", target = target).to_string(),
+                    )]
                 } else {
                     vec![SmOutput::Reply(SdRes::Ok(None))]
                 }
@@ -324,6 +347,7 @@ impl Sm {
             SdReqUnitd::DaemonReload => {
                 vec![SmOutput::Reload(self.conf_path.clone())]
             }
+            // TODO 占位: 功能未实现, 不做 i18n
             SdReqUnitd::SetEnvironment | SdReqUnitd::UnsetEnvironment => {
                 vec![res_err("TODO")]
             }
@@ -346,19 +370,19 @@ impl Sm {
                 })]
             }
             SdReqUnitOpRO::Config => {
-                // 被 mask 的 unit 视为不存在, 不返回配置详情.
+                // 被 mask 的 unit 视为不存在, 不返回配置详情
                 if self.units.masked(&name) {
-                    vec![res_err(not_found_msg(&name))]
+                    vec![res_not_found(&name)]
                 } else {
                     match self.units.get(&name) {
                         Some(c) => vec![SmOutput::Reply(SdRes::Config(c.clone()))],
-                        None => vec![res_err(not_found_msg(&name))],
+                        None => vec![res_not_found(&name)],
                     }
                 }
             }
             SdReqUnitOpRO::ListDependencies => {
                 if self.units.masked(&name) || !self.units.contains(&name) {
-                    vec![res_err(not_found_msg(&name))]
+                    vec![res_not_found(&name)]
                 } else {
                     vec![SmOutput::Reply(SdRes::Dependencies(SdResPage {
                         total: 0,
@@ -390,6 +414,7 @@ impl Sm {
             | SdReqUnitOp::TryReloadOrRestart
             | SdReqUnitOp::ResetFailed) => self.handle_service_op(name, op),
             // 暂不支持
+            // TODO 占位: 功能未实现, 不做 i18n
             SdReqUnitOp::Clean => vec![res_err("TODO")],
         }
     }
@@ -399,7 +424,7 @@ impl Sm {
     /// 对于不支持 enable/disable 的 unit (无 `[Install]` 配置), 忽略并返回成功.
     fn handle_preset(&mut self, name: String) -> Vec<SmOutput> {
         if !self.units.contains(&name) {
-            return vec![res_err(not_found_msg(&name))];
+            return vec![res_not_found(&name)];
         }
         if self.units.enable_sta(&name) == EnableSta::Static {
             return vec![SmOutput::Reply(SdRes::Ok(None))];
@@ -415,13 +440,13 @@ impl Sm {
         if enabled {
             // enable / reenable 需要校验 target 与 masked, 并读取 unit 配置
             let Some(unit) = self.units.get(&name).cloned() else {
-                return vec![res_err(not_found_msg(&name))];
+                return vec![res_not_found(&name)];
             };
             if let Err(e) = validate_enable(&unit, self.units.enable_sta(&name)) {
                 return vec![res_err(e)];
             }
         } else if !self.units.contains(&name) {
-            return vec![res_err(not_found_msg(&name))];
+            return vec![res_not_found(&name)];
         }
 
         self.units.set_enabled(&name, enabled);
@@ -457,8 +482,8 @@ impl Sm {
                 let warning = if exists {
                     None
                 } else {
-                    // unit 不存在时仍然 mask, 但输出警告 (与 systemd 一致).
-                    Some(format!("Unit {} does not exist, proceeding anyway.", name))
+                    // unit 不存在时仍然 mask, 但输出警告 (与 systemd 一致)
+                    Some(t!("sysd.unit_not_exist_proceed", name = name).to_string())
                 };
 
                 self.units.set_masked(&name, true);
@@ -479,9 +504,9 @@ impl Sm {
                 )]
             }
             MaskOp::Unmask => {
-                // 只有当前配置中存在, 或已被 mask 的 unit 才能 unmask.
+                // 只有当前配置中存在, 或已被 mask 的 unit 才能 unmask
                 if !self.units.masked(&name) && !self.units.contains(&name) {
-                    return vec![res_err(not_found_msg(&name))];
+                    return vec![res_not_found(&name)];
                 }
                 self.units.set_masked(&name, false);
                 let enabled = self.units.enabled(&name);
@@ -501,7 +526,7 @@ impl Sm {
 
     /// 统一处理转发给 ServiceD 的单个 unit 操作
     fn handle_service_op(&self, name: String, op: SdReqUnitOp) -> Vec<SmOutput> {
-        // ResetFailed 且 name 为空 = 清除全部, 无需 unit 类型判断.
+        // ResetFailed 且 name 为空 = 清除全部, 无需 unit 类型判断
         let reset_all = match &op {
             SdReqUnitOp::ResetFailed => name.is_empty(),
             _ => false,
@@ -514,7 +539,7 @@ impl Sm {
             })];
         }
 
-        // 所有可能启动 (或重载后重启) 的 unit 操作, 对被 mask 的 unit 都要阻止.
+        // 所有可能启动 (或重载后重启) 的 unit 操作, 对被 mask 的 unit 都要阻止
         let may_start = matches!(
             &op,
             SdReqUnitOp::Start
@@ -525,7 +550,7 @@ impl Sm {
         );
 
         if may_start && self.units.load_sta(&name) == LoadSta::Masked {
-            return vec![res_err(format!("Unit {} is masked.", name))];
+            return vec![res_err(t!("sysd.unit_masked", name = name).to_string())];
         }
         let conf = self.units.get(&name).cloned();
         let utype = conf
@@ -539,7 +564,9 @@ impl Sm {
             // 暂不支持
             //UnitType::Timer => vec![SmOutput::SendTimer],
             //UnitType::Target => TODO,
-            _ => vec![res_err(format!("cannot operate unit `{}`", name))],
+            _ => vec![res_err(
+                t!("sysd.cannot_operate_unit", name = name).to_string(),
+            )],
         }
     }
 }
@@ -577,10 +604,13 @@ fn has_async_pending(a: &[SmOutput]) -> bool {
         .any(|o| matches!(o, SmOutput::Reload(..) | SmOutput::WriteDb(..)))
 }
 
-/// 构造 enable / disable / reenable 的日志动作
+/// 构造 enable / disable / reenable 的日志动作.
+///
+/// `msg` 取值 "enabled" / "disabled" / "reenabled",
+/// 是写入日志 (数据库) 的状态词, 不做 i18n.
 fn log_enabled(name: &str, msg: &'static str) -> SmOutput {
     SmOutput::Log {
-        level: "info",
+        level: LEVEL_INFO,
         unit: Some(name.to_string()),
         msg: msg.to_string(),
     }
@@ -588,27 +618,29 @@ fn log_enabled(name: &str, msg: &'static str) -> SmOutput {
 
 /// 校验一个 unit 是否可 enable
 fn validate_enable(unit: &Unit, enable: EnableSta) -> Result<(), String> {
-    // TODO: sysd 暂只支持一个 WantedBy, 多行语法只取第一个.
+    // TODO: sysd 暂只支持一个 WantedBy, 多行语法只取第一个
     if unit.install.wanted_by.first().map(|s| s.as_str()) != Some(TARGET_DEFAULT) {
-        return Err(format!(
-            "unit `{}` cannot be enabled (unknown target `{:?}`)",
-            unit.name, unit.install.wanted_by,
-        ));
+        return Err(t!(
+            "sysd.cannot_enable_unknown_target",
+            name = unit.name,
+            target = format!("{:?}", unit.install.wanted_by),
+        )
+        .to_string());
     }
     if enable == EnableSta::Masked {
-        return Err(format!("Unit {} is masked.", unit.name));
+        return Err(t!("sysd.unit_masked", name = unit.name).to_string());
     }
     Ok(())
 }
 
 /// 构造错误响应动作
 fn res_err(msg: impl Into<String>) -> SmOutput {
-    SmOutput::Reply(SdRes::Err(msg.into()))
+    SmOutput::Reply(SdRes::Err(SdResErr::M(msg.into())))
 }
 
-/// unit 未找到的错误消息
-fn not_found_msg(name: &str) -> String {
-    format!("Unit {} not found.", name)
+/// 构造 unit 未找到的错误响应动作
+fn res_not_found(name: &str) -> SmOutput {
+    SmOutput::Reply(SdRes::Err(SdResErr::UnitNotFound(name.to_string())))
 }
 
 #[cfg(test)]

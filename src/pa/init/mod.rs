@@ -57,7 +57,7 @@ pub fn spawn_signal_watch(tx: mpsc::Sender<()>) {
                     tx.send(()).await.expect("signal watch receiver dropped");
                 }
                 Err(e) => {
-                    warn!("install SIGTERM handler: {}", e);
+                    warn!("{}", t!("pa.install_sigterm", err = e));
                 }
             }
         });
@@ -70,13 +70,16 @@ pub fn spawn_signal_watch(tx: mpsc::Sender<()>) {
 
         tokio::spawn(async move {
             if service {
-                // Windows 服务模式: 等待 SCM 停止请求 (无控制台, 不监听 Ctrl+C).
+                // Windows 服务模式: 等待 SCM 停止请求 (无控制台, 不监听 Ctrl+C)
                 stop.wait().await;
             } else if ctrl_c().await.is_err() {
-                // Ctrl+C 监听失败 (例如无控制台): 保持等待, 不发送退出信号.
+                // Ctrl+C 监听失败 (例如无控制台): 保持等待, 不发送退出信号
                 return;
             }
             tx.send(()).await.expect("signal watch receiver dropped");
         });
     }
 }
+
+#[cfg(test)]
+mod test;

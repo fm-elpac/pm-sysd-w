@@ -8,10 +8,19 @@
 const fs = require("fs");
 const path = require("path");
 const childProcess = require("child_process");
+const readline = require("readline");
 const { DatabaseSync } = require("node:sqlite");
 
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const EMIT_JS = path.join(__dirname, "emit.js");
+
+const GiB = 1024 * 1024 * 1024;
+
+// 压力测试需要在配置中把日志文件上限设到足够大, 避免测试中途触发换文件与
+// 清理, 让单个日志数据文件尽可能大. 单文件大小取 `SYSD_LOG_FILE_BYTE` 的
+// 最大允许值 4GB, 日志总大小取 50GB.
+const LOG_FILE_BYTE = 4 * GiB;
+const LOG_TOTAL_BYTE = 50 * GiB;
 
 // 服务输出结束后, 等待日志写入线程排空一段时间, 再优雅退出 init.
 const DRAIN_MS = 1500;
@@ -49,7 +58,27 @@ function run(cmd, args, opts = {}) {
   });
 }
 
+// 轮询等待 getter() 返回的文本中 (从 from 位置开始) 出现 pattern.
+// 命中时返回 { found: true, time }, 超时返回 { found: false, time: null }.
+async function waitForText(getter, pattern, timeoutMs, from = 0) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const text = getter();
+    if (text.length > from) {
+      const i = text.indexOf(pattern, from);
+      if (i >= 0) {
+        return { found: true, time: Date.now() };
+      }
+    }
+    await sleep(5);
+  }
+  return { found: false, time: null };
+}
+
 // 运行一个长驻进程, 返回 { child, pid, stdout, stderr }.
+//
+// init 的 stderr 按行透传到本进程 stderr, 便于发现未处理的问题; 其中 `dropping
+// log` 丢弃警告由 stress.js 单独统计, 不透传以免刷屏.
 function spawnLong(cmd, args, opts = {}) {
   const child = childProcess.spawn(cmd, args, {
     cwd: opts.cwd,
@@ -59,13 +88,39 @@ function spawnLong(cmd, args, opts = {}) {
   });
   let stdout = "";
   let stderr = "";
+  let stderrLine = "";
   child.stdout.on("data", (d) => {
     stdout += d;
   });
   child.stderr.on("data", (d) => {
     stderr += d;
+    stderrLine += d;
+    let i;
+    while ((i = stderrLine.indexOf("\n")) >= 0) {
+      const line = stderrLine.slice(0, i);
+      stderrLine = stderrLine.slice(i + 1);
+      if (!line.includes("dropping log")) {
+        process.stderr.write(line + "\n");
+      }
+    }
   });
-  return { child, pid: child.pid, stdout: () => stdout, stderr: () => stderr };
+  // `close` 在进程退出且其 stdio 管道关闭后触发. Windows 的 soft-reboot 会
+  // 启动新进程并继承旧的 stdout/stderr 管道, 因此 `close` 会等到新进程也退出
+  // 才触发, 比 `child.exitCode` (只反映旧进程) 更可靠.
+  let closed = false;
+  let closeCode = null;
+  child.on("close", (code) => {
+    closed = true;
+    closeCode = code;
+  });
+  return {
+    child,
+    pid: child.pid,
+    stdout: () => stdout,
+    stderr: () => stderr,
+    closed: () => closed,
+    closeCode: () => closeCode,
+  };
 }
 
 // 查找已编译的二进制, 优先 release.
@@ -136,17 +191,37 @@ function execArgv(scenario, i, dir) {
   return argv;
 }
 
-// 生成一个场景的集中式配置, 返回 { confPath, dbPath }.
+// 生成一个场景的集中式配置, 返回 { confPath, dbPath, logDir }.
+// 每个 service 使用 Type=simple (不重启), 并写入 Install.WantedBy =
+// default.target, 供 enable 后 soft-reboot 自动启动.
+// dbPath 指向日志数据库 (log 表所在文件), 供 readDbStats 读取.
+// logDir 指向日志文件目录 (日志文件模式), 供 readFileStats 读取.
 // opts.noIndex 为 true 时, 在 [env] 中写入 SYSD_DB_LOG_NO_INDEX = "1".
+// opts.store 为 "file" 时, 在 [env] 中写入 SYSD_LOG_FILE_DIR = "logs",
+// 启用日志文件模式 (禁用日志数据库).
 function buildConfig(scenario, dir, opts = {}) {
+  const store = opts.store || "db";
   const lines = [];
   lines.push("pm_tc = 1");
   lines.push("");
   lines.push("[env]");
   lines.push("SYSD_DB = " + tomlStr("stress.db"));
+  lines.push("SYSD_DB_LOG = " + tomlStr("stress.log.db"));
   if (opts.noIndex) {
     lines.push("SYSD_DB_LOG_NO_INDEX = " + tomlStr("1"));
   }
+  if (store === "file") {
+    lines.push("SYSD_LOG_FILE_DIR = " + tomlStr("logs"));
+  }
+  // 单文件大小与日志总大小设到很大, 使日志数据文件在测试期间足够大, 不受
+  // 换文件 (100MB 默认) 与总大小清理 (2GB 默认) 影响.
+  lines.push("SYSD_LOG_FILE_BYTE = " + tomlStr(String(LOG_FILE_BYTE)));
+  lines.push("SYSD_LOG_TOTAL_BYTE = " + tomlStr(String(LOG_TOTAL_BYTE)));
+  // 启用单 unit 日志限速, 全局设为一个足够大的上限: 1 秒窗口 1000 万条.
+  // 全速场景中单个 unit 的速率远低于此值, 测试全程不会实际触发限速,
+  // 只是让限速逻辑保持开启, 与默认关闭/低限速区分开.
+  lines.push("SYSD_LOG_RATE_LIMIT_INTERVAL_S = " + tomlStr("1"));
+  lines.push("SYSD_LOG_RATE_LIMIT_BURST_N = " + tomlStr("10000000"));
   lines.push("");
 
   for (let i = 0; i < scenario.services; i++) {
@@ -158,13 +233,23 @@ function buildConfig(scenario, dir, opts = {}) {
     lines.push(
       tomlStr("env:Unit.Description") + " = " + tomlStr(`log stress ${label}`),
     );
+    lines.push(tomlStr("env:Service.Type") + " = " + tomlStr("simple"));
     lines.push(tomlStr("env:Service.ExecStart") + " = " + tomlStr(exec));
+    lines.push(
+      tomlStr("env:Install.WantedBy") + " = " + tomlStr("default.target"),
+    );
     lines.push("");
   }
 
   const confPath = path.join(dir, "log-stress.conf.toml");
   fs.writeFileSync(confPath, lines.join("\n"));
-  return { confPath, dbPath: path.join(dir, "stress.db") };
+  // dbPath 指向日志数据库 (log 表所在文件), 供 readDbStats 读取.
+  // logDir 指向日志文件目录 (日志文件模式), 供 readFileStats 读取.
+  return {
+    confPath,
+    dbPath: path.join(dir, "stress.log.db"),
+    logDir: store === "file" ? path.join(dir, "logs") : null,
+  };
 }
 
 // 等待 init 就绪: 反复用 whoami 连接, 直到成功或超时.
@@ -264,6 +349,126 @@ async function readDbStats(dbPath, opts = {}) {
   };
 }
 
+// 流式读取一个 JSONL 日志文件: 跳过首行版本标记, 逐行解析后回调 onRow.
+// 使用 readline 逐行处理, 避免一次把大文件全部读入内存 (Node 单字符串上限约
+// 512MB, 超过后 readFileSync 会报错).
+function countLogFile(filePath, onRow) {
+  return new Promise((resolve, reject) => {
+    const input = fs.createReadStream(filePath, { encoding: "utf8" });
+    const rl = readline.createInterface({ input, crlfDelay: Infinity });
+    let first = true;
+    rl.on("line", (line) => {
+      if (first) {
+        first = false;
+        return;
+      }
+      if (line === "") {
+        return;
+      }
+      let m = null;
+      try {
+        m = JSON.parse(line);
+      } catch (_) {
+        // 损坏的行跳过, 不影响整体统计.
+        return;
+      }
+      if (typeof m.level !== "string") {
+        return;
+      }
+      onRow(m);
+    });
+    rl.on("close", resolve);
+    rl.on("error", reject);
+  });
+}
+
+// 读取日志文件模式的统计. 扫描日志目录中的 `ULID.log` 文件, 跳过每文件第 1 行
+// 版本标记, 统计 level 为 stdout/stderr 的日志条数与 msg 总字节.
+// 语义与 readDbStats 一致, 便于对比两种存储模式.
+// bytes 为 true 时额外统计 msg 总长度. 测试数据为 ASCII (pad 为 `x`),
+// 因此 msg 的字符数等于字节数.
+async function readFileStats(logDir, opts = {}) {
+  let lastErr = null;
+  for (let i = 0; i < 5; i++) {
+    try {
+      let stored = 0;
+      let totalRows = 0;
+      let storedBytes = 0;
+      const names = fs.readdirSync(logDir).filter((n) => n.endsWith(".log"));
+      for (const name of names) {
+        await countLogFile(path.join(logDir, name), (m) => {
+          totalRows++;
+          if (m.level === "stdout" || m.level === "stderr") {
+            stored++;
+            if (opts.bytes) {
+              storedBytes += Buffer.byteLength(String(m.msg ?? ""));
+            }
+          }
+        });
+      }
+      return {
+        stored,
+        totalRows,
+        storedBytes: opts.bytes ? storedBytes : null,
+      };
+    } catch (e) {
+      lastErr = e;
+      await sleep(200);
+    }
+  }
+  return {
+    stored: null,
+    totalRows: null,
+    storedBytes: null,
+    error: lastErr ? String(lastErr) : "read log files failed",
+  };
+}
+
+// 从 init stderr 中解析 debug 空日志写入线程 (`SYSD_DEBUG_LOG_NULL=1`) 输出的
+// 单行统计 JSON. 返回结构与 readDbStats / readFileStats 一致, 并额外返回
+// receivedBytes (接收日志内容总字节). stored = stdout + stderr 条数,
+// storedBytes = stdout + stderr 的 msg 字节, totalRows = 接收总条数.
+function readNullStats(stderr) {
+  const missing = (msg) => ({
+    stored: null,
+    totalRows: null,
+    storedBytes: null,
+    receivedBytes: null,
+    error: msg,
+  });
+
+  const marker = '"log-debug-null"';
+  const last = stderr.lastIndexOf(marker);
+  if (last < 0) {
+    return missing("log-debug-null stats not found");
+  }
+
+  const lineStart = stderr.lastIndexOf("\n", last) + 1;
+  const brace = stderr.indexOf("{", lineStart);
+  if (brace < 0) {
+    return missing("log-debug-null stats JSON brace not found");
+  }
+
+  const lineEnd = stderr.indexOf("\n", brace);
+  const line = lineEnd < 0 ? stderr.slice(brace) : stderr.slice(brace, lineEnd);
+
+  let obj = null;
+  try {
+    obj = JSON.parse(line);
+  } catch (e) {
+    return missing(String(e));
+  }
+
+  const countBy = obj.count_by_level || {};
+  const byteBy = obj.byte_by_level || {};
+  return {
+    stored: (Number(countBy.stdout) || 0) + (Number(countBy.stderr) || 0),
+    totalRows: Number(obj.count) || 0,
+    storedBytes: (Number(byteBy.stdout) || 0) + (Number(byteBy.stderr) || 0),
+    receivedBytes: Number(obj.byte) || 0,
+  };
+}
+
 // 读取指定进程的内存占用 (RSS, 单位字节). 不支持时返回 null.
 function readRss(pid) {
   if (process.platform === "linux") {
@@ -305,15 +510,44 @@ function readRss(pid) {
   return null;
 }
 
+// 用 `whoami --json` 读取 init 自身 pid. 连接或解析失败时重试, 直到超时.
+// Windows 的 soft-reboot 会更换 init 进程 pid, 用此函数找到新 pid.
+async function readInitPid(ctl, machine, dir, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const r = await run(ctl, ["--machine=" + machine, "whoami", "--json"], {
+      cwd: dir,
+    });
+    if (r.code === 0) {
+      try {
+        const obj = JSON.parse(r.stdout.trim());
+        if (obj && Number.isFinite(obj.Pid)) {
+          return obj.Pid;
+        }
+      } catch (_) {
+        // 输出解析失败, 重试.
+      }
+    }
+    await sleep(50);
+  }
+  return null;
+}
+
 // 启动内存采样, 返回 { stop }.
+// getPid 为函数时每次采样调用它获取当前 pid (Windows soft-reboot 会换 pid),
+// 为数字时固定使用此 pid.
 // stop() 返回 { min, max, avg, count, samples } (均为字节或样本).
-function startRssSampler(pid, intervalMs) {
+function startRssSampler(getPid, intervalMs) {
   let min = null;
   let max = null;
   let sum = 0;
   let count = 0;
   const samples = [];
   const timer = setInterval(() => {
+    const pid = typeof getPid === "function" ? getPid() : getPid;
+    if (pid === null || pid === undefined) {
+      return;
+    }
     const v = readRss(pid);
     if (v === null) {
       return;
@@ -391,6 +625,7 @@ module.exports = {
   DEFAULT_SAMPLE_MS,
   sleep,
   run,
+  waitForText,
   spawnLong,
   findBinary,
   toPosix,
@@ -401,7 +636,10 @@ module.exports = {
   readMarker,
   readProduced,
   readDbStats,
+  readFileStats,
+  readNullStats,
   readRss,
+  readInitPid,
   startRssSampler,
   countDrops,
   fmt,

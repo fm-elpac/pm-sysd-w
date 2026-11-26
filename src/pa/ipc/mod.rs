@@ -90,18 +90,19 @@ impl SysdConn {
                     Ok(())
                 }
             }
-            Err(_) => Err(PaError::Timeout(format!(
-                "wait message exceeded {} ms",
-                wait.as_millis()
-            ))),
+            Err(_) => Err(PaError::Timeout(
+                t!("pa.wait_message_timeout", ms = wait.as_millis()).to_string(),
+            )),
         }
     }
 }
 
-/// IPC 客户端 (命名管道 / UNIX socket), pm-sysd-ctl / pm-sysd-log 使用.
+/// IPC 客户端 (命名管道 / UNIX socket), pm-sysd-ctl / pm-sysd-log 使用
 pub struct SysdClient {
     inner: BufReader<p::ClientStream>,
     ipc: IpcLimit,
+    /// 当前连接是否为只读管道
+    ro: bool,
 }
 
 impl SysdClient {
@@ -113,18 +114,22 @@ impl SysdClient {
     /// - Windows `--system`: 优先连接主管道; 权限不足时回退到只读管道 `_ro`.
     pub async fn connect(instance: &Instance, limit: &SysdClientLimit) -> Result<Self, PaError> {
         let transport = choose_transport(instance, ipc_exists, None)?;
-        match Self::connect_transport(&transport, limit).await {
+        match Self::connect_transport_ro(&transport, limit, false).await {
             Ok(client) => Ok(client),
             Err(e) if matches!(&e, PaError::IpcPermission(_)) => {
                 let ro = choose_transport(instance, ipc_exists, Some(e))?;
-                Self::connect_transport(&ro, limit).await
+                Self::connect_transport_ro(&ro, limit, true).await
             }
             Err(e) => Err(e),
         }
     }
 
-    /// 连接指定 transport (平台原始地址)
-    async fn connect_transport(transport: &str, limit: &SysdClientLimit) -> Result<Self, PaError> {
+    /// 连接指定 transport (平台原始地址), `ro` 标记是否为只读连接
+    async fn connect_transport_ro(
+        transport: &str,
+        limit: &SysdClientLimit,
+        ro: bool,
+    ) -> Result<Self, PaError> {
         let stream = p::connect(
             transport,
             limit.ipc_connect_timeout,
@@ -135,7 +140,15 @@ impl SysdClient {
         Ok(Self {
             inner: BufReader::new(stream),
             ipc: limit.ipc(),
+            ro,
         })
+    }
+
+    /// 是否为只读管道连接.
+    ///
+    /// 仅 Windows 的 `--system` 实例会回退到只读管道.
+    pub fn is_readonly(&self) -> bool {
+        self.ro
     }
 
     /// 发送一条消息 (末尾自动追加换行)
@@ -244,11 +257,14 @@ pub fn choose_transport(
 ) -> Result<String, PaError> {
     let transport = instance.transport();
     if !exists(&transport) {
-        return Err(PaError::IpcNotFound(format!(
-            "instance `{}` is not running (`{}` not found)",
-            instance.name(),
-            transport
-        )));
+        return Err(PaError::IpcNotFound(
+            t!(
+                "pa.instance_not_running",
+                name = instance.name(),
+                transport = transport
+            )
+            .to_string(),
+        ));
     }
 
     match main_err {
@@ -279,7 +295,7 @@ fn bind_listener(path: &str, acl: IpcAcl) -> Result<p::Listener, PaError> {
 }
 
 /// 发送一行消息 (末尾追加换行), 带超时
-async fn send_line<W: AsyncWrite + Unpin>(
+pub(crate) async fn send_line<W: AsyncWrite + Unpin>(
     w: &mut W,
     line: &str,
     send_timeout: Duration,
@@ -291,20 +307,18 @@ async fn send_line<W: AsyncWrite + Unpin>(
     match timeout(send_timeout, w.write_all(&data)).await {
         Ok(r) => r.map_err(|e| PaError::Io(e.to_string()))?,
         Err(_) => {
-            return Err(PaError::Timeout(format!(
-                "send exceeded {} ms",
-                send_timeout.as_millis()
-            )));
+            return Err(PaError::Timeout(
+                t!("pa.send_timeout", ms = send_timeout.as_millis()).to_string(),
+            ));
         }
     }
 
     match timeout(send_timeout, w.flush()).await {
         Ok(r) => r.map_err(|e| PaError::Io(e.to_string()))?,
         Err(_) => {
-            return Err(PaError::Timeout(format!(
-                "flush exceeded {} ms",
-                send_timeout.as_millis()
-            )));
+            return Err(PaError::Timeout(
+                t!("pa.flush_timeout", ms = send_timeout.as_millis()).to_string(),
+            ));
         }
     }
     Ok(())
@@ -314,7 +328,7 @@ async fn send_line<W: AsyncWrite + Unpin>(
 ///
 /// `recv_timeout` 只约束从收到本条消息第一个字节到最后一个字节的过程,
 /// 不约束消息到来之前的等待. 对方完全不发消息时, 会一直等待.
-async fn recv_line<R: AsyncBufRead + Unpin>(
+pub(crate) async fn recv_line<R: AsyncBufRead + Unpin>(
     r: &mut R,
     recv_timeout: Duration,
     m_byte: usize,
@@ -343,10 +357,9 @@ async fn recv_line<R: AsyncBufRead + Unpin>(
                 Some(pos) => {
                     buf.extend_from_slice(&available[..pos]);
                     if buf.len() > m_byte {
-                        return Err(PaError::TooLong(format!(
-                            "message exceeds {} bytes",
-                            m_byte
-                        )));
+                        return Err(PaError::TooLong(
+                            t!("pa.too_long", bytes = m_byte).to_string(),
+                        ));
                     }
                     r.consume(pos + 1);
                     break;
@@ -356,10 +369,9 @@ async fn recv_line<R: AsyncBufRead + Unpin>(
                     let n = available.len();
                     r.consume(n);
                     if buf.len() > m_byte {
-                        return Err(PaError::TooLong(format!(
-                            "message exceeds {} bytes",
-                            m_byte
-                        )));
+                        return Err(PaError::TooLong(
+                            t!("pa.too_long", bytes = m_byte).to_string(),
+                        ));
                     }
                 }
             }
@@ -368,15 +380,14 @@ async fn recv_line<R: AsyncBufRead + Unpin>(
         while buf.last() == Some(&b'\r') {
             buf.pop();
         }
-        String::from_utf8(buf).map_err(|e| PaError::Msg(format!("invalid utf-8: {}", e)))
+        String::from_utf8(buf).map_err(|e| PaError::Msg(t!("pa.invalid_utf8", err = e).to_string()))
     };
 
     match timeout(recv_timeout, inner).await {
         Ok(res) => res,
-        Err(_) => Err(PaError::Timeout(format!(
-            "receive exceeded {} ms",
-            recv_timeout.as_millis()
-        ))),
+        Err(_) => Err(PaError::Timeout(
+            t!("pa.recv_timeout", ms = recv_timeout.as_millis()).to_string(),
+        )),
     }
 }
 

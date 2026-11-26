@@ -1,12 +1,10 @@
 //! UnitD actor 集成测试 (unit 管理: 配置, enable/mask, daemon-reload, default target).
 
-use tokio::sync::oneshot;
-
 use crate::{
     conf::{UnitType, limit::SysdLimit},
     db::{DbClient, UnitState},
-    jsonl::{SdReq, SdReqUnitOp, SdReqUnitd, SdReqUnitdRO, SdRes},
-    sysd::{SysDM, test_util::*},
+    jsonl::{SdReq, SdReqUnitOp, SdReqUnitd, SdReqUnitdRO, SdRes, SdResErr},
+    sysd::test_util::*,
     sysu::{EnableSta, LoadSta, UnitSta},
 };
 
@@ -206,7 +204,7 @@ async fn mask_missing_unit_returns_warning() {
 
 #[tokio::test]
 async fn mask_without_now_keeps_running_service() {
-    let (sysd, _logd, _dir) = make_sysd(&unit_conf(&run_cmd(), ""));
+    let (sysd, _logd, _dir) = make_sysd(&unit_conf(&run_cmd_long(), ""));
     svc_start(&sysd, "t.service").await.unwrap();
     unit_mask(&sysd, "t.service", false).await.unwrap();
 
@@ -331,9 +329,9 @@ async fn start_default_target() {
     unit_enable(&sysd, "d.service", false).await.unwrap();
     unit_mask(&sysd, "d.service", false).await.unwrap();
 
-    let (tx, rx) = oneshot::channel();
-    sysd.send(SysDM::StartDefaultTarget(tx)).await.unwrap();
-    rx.await.unwrap().unwrap();
+    crate::sysd::test_util::start_default_target(&sysd)
+        .await
+        .unwrap();
 
     assert!(is_active(&sysd, "a.service").await);
     assert!(!is_active(&sysd, "b.service").await);
@@ -353,7 +351,7 @@ async fn handle_todo_commands() {
     ];
     for cmd in cmds {
         match handle(&sysd, &cmd).await {
-            SdRes::Err(message) => assert!(message.contains("TODO")),
+            SdRes::Err(SdResErr::M(message)) => assert!(message.contains("TODO")),
             other => panic!("unexpected response: {:?}", other),
         }
     }

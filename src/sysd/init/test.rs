@@ -9,6 +9,7 @@ use crate::{
     },
     pa::{Instance, SysdClient, ipc_exists},
     sysd::test_util,
+    sysu::DaemonSta,
     test::TempDir,
 };
 
@@ -21,10 +22,7 @@ fn noop_print_version() {}
 fn is_readonly_accepts_read_queries() {
     assert!(SdReq::is_readonly(&SdReq::LogRO(SdReqLogRO::Query(
         SdReqLogQuery {
-            filter: SdReqLogQueryFilter {
-                level: None,
-                unit: None,
-            },
+            filter: SdReqLogQueryFilter { unit: None },
             pos: SdReqPagePos::Start(0),
             asc: true,
             limit: 0,
@@ -50,6 +48,26 @@ fn is_readonly_rejects_modifying_commands() {
         name: "t.service".to_string(),
         op: SdReqUnitOp::Start,
     })));
+}
+
+/// 等待 route 就绪 (通过 is-system-running 轮询, 直到不再返回 initializing).
+async fn wait_sysd_ready(client: &mut SysdClient) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        client
+            .send(encode_frame(&SdReq::UnitdRO(SdReqUnitdRO::SystemState)).unwrap())
+            .await
+            .unwrap();
+        let resp = client.recv().await.unwrap();
+        let res: SdRes = decode_frame(&resp).unwrap();
+        match res {
+            SdRes::SystemState(DaemonSta::Initializing) => {
+                assert!(std::time::Instant::now() < deadline, "sysd not ready");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            _ => return,
+        }
+    }
 }
 
 /// 等待实例 IPC 端点出现 并 完成握手, 返回 客户端连接.
@@ -90,6 +108,7 @@ async fn run_exit_via_client() {
     ));
 
     let mut client = connect_client(&instance).await;
+    wait_sysd_ready(&mut client).await;
     client
         .send(encode_frame(&SdReq::SysD(SdReqSysd::Exit)).unwrap())
         .await
@@ -119,6 +138,7 @@ async fn run_soft_reboot_via_client() {
     ));
 
     let mut client = connect_client(&instance).await;
+    wait_sysd_ready(&mut client).await;
     client
         .send(encode_frame(&SdReq::SysD(SdReqSysd::SoftReboot)).unwrap())
         .await

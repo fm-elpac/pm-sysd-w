@@ -1,7 +1,7 @@
 //! init 与 unit_d 共享的加载逻辑.
 //!
 //! 配置加载通过 [`Reloader`] trait 抽象: 生产实现 [`proc::SelfReloader`]
-//! 启动 `pm-sysd-init --reload` 子进程, 只调用 pm-tc 读取 toml 配置,
+//! 启动 `pm-sysd-init --reload` 进程, 只调用 pm-tc 读取 toml 配置,
 //! 把 [`Conf`] 序列化为 JSON 写入 stdout 后退出. 本模块读取此 JSON,
 //! 再通过数据库读取 mask / enable 状态, 组装为 [`ReloadR`].
 //!
@@ -49,7 +49,7 @@ pub trait Reloader: Send + Sync {
 /// 读取数据库中的 mask / enable 状态, 组装为 [`ReloadR`].
 ///
 /// `db` 为 `None` 时打开数据库并返回.
-/// 为 `Some` 时复用该数据库, 返回的 `DbClient` 可忽略.
+/// 为 `Some` 时复用此数据库, 返回的 `DbClient` 可忽略.
 pub async fn assemble(
     db: Option<DbClient>,
     conf: Conf,
@@ -58,12 +58,7 @@ pub async fn assemble(
     let db = match db {
         Some(db) => db,
         None => {
-            let open_res = if conf.db_log_no_index {
-                DbClient::open_log_no_index(&conf.db_path, limit)
-            } else {
-                DbClient::open(&conf.db_path, limit)
-            };
-            open_res.map_err(|e| SysdError::Failed(e.to_string()))?
+            DbClient::open(&conf.db_path, limit).map_err(|e| SysdError::Failed(e.to_string()))?
         }
     };
 

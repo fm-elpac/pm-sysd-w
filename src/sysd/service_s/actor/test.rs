@@ -137,7 +137,7 @@ async fn remain_after_exit() {
 
 #[tokio::test]
 async fn win_create_no_window_starts() {
-    let text = unit_conf(&run_cmd(), r#""env:Win.CreateNoWindow" = "yes""#);
+    let text = unit_conf(&run_cmd_long(), r#""env:Win.CreateNoWindow" = "yes""#);
     let (sysd, _logd, _dir) = make_sysd(&text);
     svc_start(&sysd, "t.service").await.unwrap();
     assert!(is_active(&sysd, "t.service").await);
@@ -279,7 +279,7 @@ async fn exec_reload_captures_output() {
 #[tokio::test]
 async fn oneshot_timeout_start_fails() {
     let text = unit_conf(
-        &run_cmd(),
+        &run_cmd_long(),
         r#""env:Service.Type" = "oneshot"
 "env:Service.TimeoutStartSec" = "1"
 "#,
@@ -334,6 +334,81 @@ async fn start_limit_hit_auto_restart() {
 }
 
 #[tokio::test]
+async fn start_while_starting_is_rejected() {
+    let text = unit_conf(&slow_ok_cmd(), r#""env:Service.Type" = "oneshot""#);
+    let (sysd, _logd, _dir) = make_sysd(&text);
+
+    let first_sysd = sysd.clone();
+    let first = tokio::spawn(async move { svc_start(&first_sysd, "t.service").await });
+
+    pump_until(&sysd, |s| {
+        Box::pin(async move {
+            let st = status(s, "t.service").await.unwrap();
+            st.active == UnitSta::Activating
+        })
+    })
+    .await;
+
+    // 首次 start 尚未完成, 再次 start 立即失败
+    let e = svc_start(&sysd, "t.service").await.unwrap_err();
+    assert!(e.to_string().contains("start"), "{}", e);
+
+    first.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn stop_preempts_starting_oneshot() {
+    let text = unit_conf(&run_cmd(), r#""env:Service.Type" = "oneshot""#);
+    let (sysd, _logd, _dir) = make_sysd(&text);
+
+    let first_sysd = sysd.clone();
+    let first = tokio::spawn(async move { svc_start(&first_sysd, "t.service").await });
+
+    pump_until(&sysd, |s| {
+        Box::pin(async move {
+            let st = status(s, "t.service").await.unwrap();
+            st.active == UnitSta::Activating
+        })
+    })
+    .await;
+
+    // stop 中断尚未完成的 start
+    svc_stop(&sysd, "t.service").await.unwrap();
+    assert!(first.await.unwrap().is_err());
+    assert!(!is_active(&sysd, "t.service").await);
+}
+
+#[tokio::test]
+async fn kill_preempts_slow_stop() {
+    let text = unit_conf(
+        &run_cmd(),
+        &format!(
+            r#""env:Service.ExecStop" = "{}"
+"env:Service.TimeoutStopSec" = "90""#,
+            toml_str(&run_cmd_long())
+        ),
+    );
+    let (sysd, _logd, _dir) = make_sysd(&text);
+    svc_start(&sysd, "t.service").await.unwrap();
+
+    let stop_sysd = sysd.clone();
+    let stop = tokio::spawn(async move { svc_stop(&stop_sysd, "t.service").await });
+
+    pump_until(&sysd, |s| {
+        Box::pin(async move {
+            let st = status(s, "t.service").await.unwrap();
+            st.sub == UnitSubSta::Service(ServiceSta::Stop)
+        })
+    })
+    .await;
+
+    // kill 中断正在执行 ExecStop 的 stop
+    svc_kill(&sysd, "t.service").await.unwrap();
+    assert!(stop.await.unwrap().is_err());
+    assert!(!is_active(&sysd, "t.service").await);
+}
+
+#[tokio::test]
 async fn exec_stop_captures_output() {
     let text = format!(
         r#"pm_tc = 1
@@ -352,4 +427,49 @@ async fn exec_stop_captures_output() {
     svc_start(&sysd, "t.service").await.unwrap();
     svc_stop(&sysd, "t.service").await.unwrap();
     wait_stdout_stderr(&logd, "t.service", "hello", "oops").await;
+}
+
+#[tokio::test]
+async fn natural_exit_runs_exec_stop() {
+    // ExecStart 立即成功退出: 验证自然退出也会执行 ExecStop
+    let text = format!(
+        r#"pm_tc = 1
+
+[[t.sysd]]
+"env:Unit" = "t.service"
+"env:Unit.Description" = "test service"
+"env:Service.ExecStart" = "{}"
+"env:Service.ExecStop" = "{}"
+"#,
+        toml_str(&ok_cmd()),
+        toml_str(&out_err_cmd())
+    );
+    let (sysd, logd, _dir) = make_sysd(&text);
+
+    svc_start(&sysd, "t.service").await.unwrap();
+    wait_stdout_stderr(&logd, "t.service", "hello", "oops").await;
+    assert!(!is_active(&sysd, "t.service").await);
+    assert!(!is_failed(&sysd, "t.service").await);
+}
+
+#[tokio::test]
+async fn exec_stop_failure_marks_failed() {
+    // ExecStop 失败: 单元最终 failed
+    let text = format!(
+        r#"pm_tc = 1
+
+[[t.sysd]]
+"env:Unit" = "t.service"
+"env:Unit.Description" = "test service"
+"env:Service.ExecStart" = "{}"
+"env:Service.ExecStop" = "{}"
+"#,
+        toml_str(&run_cmd()),
+        toml_str(&fail_cmd())
+    );
+    let (sysd, _logd, _dir) = make_sysd(&text);
+
+    svc_start(&sysd, "t.service").await.unwrap();
+    svc_stop(&sysd, "t.service").await.unwrap();
+    assert!(is_failed(&sysd, "t.service").await);
 }

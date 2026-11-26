@@ -1,0 +1,418 @@
+# pm-sysd-w 英文 locale (默认 / 回退).
+# 本文件与 zh-CN.yml 必须保持完全相同的 key 集合.
+
+# cli 共用
+cli.instance_already_specified: "--system / --user / --machine=NAME: only one may be specified"
+cli.instance_not_found: "no pm-sysd-init instance found (tried --system, then --user)"
+cli.m_needs_name: "-M needs NAME"
+cli.unknown_option: "unknown option: %{arg}"
+cli.unexpected_response: "unexpected response from init"
+
+# cli.ctl
+cli.ctl.now_requires: "--now is only valid with enable/disable/mask"
+cli.ctl.json_requires: "--json is only valid with whoami"
+cli.ctl.missing_command: "missing command"
+cli.ctl.invalid_pid: "invalid pid: %{pid}"
+cli.ctl.whoami_pid_limit: "command `whoami` takes at most 1 pid"
+cli.ctl.command_needs_unit: "command `%{command}` needs a unit name"
+cli.ctl.command_takes_one_unit: "command `%{command}` takes only 1 unit name"
+cli.ctl.command_needs_target: "command `%{command}` needs a target name"
+cli.ctl.command_takes_one_target: "command `%{command}` takes only 1 target name"
+cli.ctl.command_no_args: "command `%{command}` takes no arguments"
+cli.ctl.reset_failed_limit: "command `reset-failed` takes at most 1 unit name"
+cli.ctl.import_environment_unimplemented: "import-environment not implemented"
+cli.ctl.unknown_command: "unknown command: %{command}"
+cli.ctl.unexpected_logs: "unexpected response: logs"
+cli.ctl.unexpected_log_clean: "unexpected response: log clean"
+cli.ctl.unexpected_whoami: "unexpected response: whoami"
+cli.ctl.help: |-
+  pm-sysd-ctl: pm-sysd-w command-line tool (like systemctl)
+
+  Usage:
+    pm-sysd-ctl [OPTIONS] <COMMAND> [UNIT ...]
+
+  Instance options:
+       --system        system instance
+       --user          current user instance
+    -M --machine=NAME  custom instance
+
+  Common commands:
+    list-units  start  stop  restart  status  enable  disable  is-enabled
+    mask  unmask  get-default  set-default  daemon-reload  exit
+
+    whoami  [PID]  query init itself, or query a service by pid
+
+  Options:
+       --now       start/stop together with enable/disable
+       --json      output whoami as single-line JSON
+       --wait      wait for operation to complete
+       --no-block  do not wait (default)
+
+    -h --help      show help
+
+# cli.init
+cli.init.reload_args: "pm-sysd-init --reload: no other arguments are allowed"
+cli.init.conf_empty: "--conf=PATH: PATH must not be empty"
+cli.init.unknown_argument: "unknown argument: %{arg}"
+cli.init.missing_instance: "missing --system / --user / --machine=XXX"
+cli.init.missing_conf: "missing --conf=PATH"
+cli.init.machine_empty: "--machine=NAME: NAME must not be empty"
+cli.init.machine_chars: "--machine=NAME: NAME may contain only [0-9A-Za-z_-]"
+cli.init.machine_too_long: "--machine=NAME: NAME must be at most 100 characters"
+cli.init.service_run_failed: "service run failed: %{code}"
+cli.init.help: |-
+  pm-sysd-init: pm-sysd-w instance (like PID 1)
+
+  Usage:
+    pm-sysd-init --system --conf=PATH
+    pm-sysd-init --user --conf=PATH
+    pm-sysd-init --machine=NAME --conf=PATH
+
+  Options:
+       --system        run system instance
+       --user          run current user instance
+       --machine=NAME  run custom instance (NAME: [0-9A-Za-z_-], length 1..=100)
+
+       --conf=PATH     main config file (pm-tc toml) path (required)
+
+    -h --help          show help
+
+# cli.log
+cli.log.u_needs_unit: "-u needs UNIT"
+cli.log.unexpected_argument: "unexpected argument: %{arg}"
+cli.log.clean_no_unit: "--clean cannot be used with -u/--unit"
+cli.log.query_no_args: "--query cannot be used with other arguments"
+cli.log.clean_result_count: "Cleaned %{cleaned_count} entries (%{cleaned_byte} bytes), retained %{retained_count} entries (%{retained_byte} bytes)."
+cli.log.clean_result_byte: "Cleaned %{cleaned_byte} bytes, retained %{retained_byte} bytes."
+cli.log.help: |-
+  pm-sysd-log: pm-sysd-w log viewer (like journalctl)
+
+  Usage:
+    pm-sysd-log [OPTIONS]
+
+  Instance options:
+       --system        system instance
+       --user          current user instance
+    -M --machine=NAME  custom instance
+
+  Filter/display options:
+    -e              jump to end of logs (default)
+    -u --unit=UNIT  only show logs of the specified unit
+    -x --catalog    show explanation text (no effect in this version)
+
+  Maintenance:
+       --clean      trigger a manual log cleanup (pm-sysd-w specific)
+
+    -h --help       show help
+
+# lib (多模块通用)
+
+# jsonl
+jsonl.protocol_version_mismatch: "protocol version mismatch: local `%{local}`, remote `%{remote}`"
+jsonl.software_version_mismatch: "software version mismatch: local `%{local}`, remote `%{remote}`"
+jsonl.unit_not_found: "Unit %{name} not found."
+
+# sysu
+sysu.unexpected_unit_state: "unexpected unit state response"
+
+# conf
+conf.config_size_exceeded: "total size of config files exceeds %{bytes} bytes"
+conf.file_read_unsupported: "file_read is not supported"
+conf.db_same_file: "SYSD_DB and SYSD_DB_LOG must be different files: `%{path}`"
+conf.duplicate_unit: "duplicate unit `%{name}`"
+conf.unsupported_key: "unit `%{name}`: unsupported key `%{key}`; ignored"
+conf.unknown_service_type: "unit `%{name}`: unknown Service.Type `%{value}`"
+conf.unknown_restart: "unit `%{name}`: unknown Service.Restart `%{value}`"
+conf.invalid_unit_name: "invalid unit name `%{name}`: %{err}"
+conf.unit_name_too_long: "unit name `%{name}` exceeds %{bytes} bytes"
+conf.unsupported_unit_type: "unit `%{name}`: unsupported unit type (supported suffixes: .service, .timer, .target)"
+conf.unit_name_empty: "unit name `%{name}`: name must not be empty before `%{suffix}`"
+conf.timer_not_implemented: "unit `%{name}`: timer units are not implemented yet"
+conf.custom_target_unsupported: "unit `%{name}`: custom target units are not supported"
+conf.key_too_long: "`%{key}` key (%{bytes} bytes) exceeds %{max} bytes"
+conf.value_too_long: "`%{key}` value (%{bytes} bytes) exceeds %{max} bytes"
+conf.total_too_long: "unit config total size (%{bytes} bytes) exceeds %{max} bytes"
+conf.exec_empty: "unit `%{name}`: ExecStart and ExecStop must not both be empty"
+conf.simple_requires_execstart: "unit `%{name}`: Type=simple requires ExecStart"
+conf.execstart_remain: "unit `%{name}`: missing ExecStart requires RemainAfterExit=yes"
+conf.multiple_execstart: "unit `%{name}`: more than one ExecStart is only allowed for Type=oneshot"
+conf.oneshot_restart_always: "unit `%{name}`: Restart=always is not allowed for Type=oneshot"
+conf.invalid_multiline_key: "unit `%{name}`: invalid multi-line key `%{key}` (empty suffix)"
+conf.duplicate_wanted_by: "unit `%{name}`: duplicate Install.WantedBy `%{value}`, removed"
+conf.missing_key: "missing `%{key}`"
+conf.invalid_u32: "`%{key}` must be a non-negative integer: `%{value}`"
+conf.invalid_db_log_no_index: "`SYSD_DB_LOG_NO_INDEX` must be `0` or `1`: `%{value}`"
+conf.invalid_log_file_byte: "`SYSD_LOG_FILE_BYTE` must be a non-negative integer: `%{value}`"
+conf.log_file_byte_too_large: "`SYSD_LOG_FILE_BYTE` exceeds the upper limit %{max} bytes: `%{value}`"
+conf.invalid_log_total_byte: "`SYSD_LOG_TOTAL_BYTE` must be a non-negative integer: `%{value}`"
+conf.log_total_byte_too_small: "`SYSD_LOG_TOTAL_BYTE` must be at least %{min} bytes: `%{value}`"
+conf.invalid_log_clean_interval: "`SYSD_LOG_CLEAN_M` must be a non-negative integer (minutes): `%{value}`"
+conf.invalid_log_clean_size: "`SYSD_LOG_CLEAN_SIZE_S` must be a non-negative integer (seconds): `%{value}`"
+conf.invalid_log_retention: "`SYSD_LOG_RETENTION_M` must be a non-negative integer (minutes): `%{value}`"
+conf.invalid_log_rate_limit_interval: "`SYSD_LOG_RATE_LIMIT_INTERVAL_S` must be a non-negative integer (seconds): `%{value}`"
+conf.invalid_log_rate_limit_burst: "`SYSD_LOG_RATE_LIMIT_BURST_N` must be a non-negative integer: `%{value}`"
+conf.invalid_bool: "`%{key}` must be a boolean: `%{value}`"
+conf.invalid_environment: "environment must be `KEY=VALUE`: `%{value}`"
+conf.invalid_env_var: "invalid environment variable `%{name} = %{value}`. using default"
+
+# db
+db.open: "open `%{path}`: %{err}"
+db.create_dir: "create dir `%{path}`: %{err}"
+db.schema_too_new: "database schema version `%{current}` is newer than supported `%{supported}`"
+db.log_db_no_meta: "log database `%{path}` has no `pm_sysd_w_meta` table"
+db.vacuum: "vacuum: %{err}"
+db.begin_tx: "begin transaction: %{err}"
+db.commit_tx: "commit transaction: %{err}"
+db.meta_table_exists: "meta_table_exists: %{err}"
+db.missing_program_key: "pm_sysd_w_meta table exists but missing `program` key"
+db.wrong_program: "database `%{path}` belongs to `%{actual}`, not `%{expected}`"
+db.meta_get: "meta_get: %{err}"
+db.meta_set: "meta_set: %{err}"
+db.missing_schema_version: "pm_sysd_w_meta table exists but missing valid `schema_version` key"
+db.create_tables: "create tables: %{err}"
+db.create_indexes: "create indexes: %{err}"
+db.unknown_migration: "unknown migration target %{target}"
+db.unit_list_all: "unit_list_all: %{err}"
+db.unit_write: "unit_write: %{err}"
+db.buffer_full: "db request buffer full"
+db.worker_stopped: "db worker stopped"
+db.spawn_worker: "spawn db worker thread: %{err}"
+db.spawn_log_writer: "spawn log writer thread: %{err}"
+db.log_writer_stopped: "log writer stopped"
+db.log_writer_send_first_get: "log writer: send first get: %{err}"
+db.log_writer_drop_overlong: "log writer: dropping over-long log"
+db.log_write: "log write: %{err}"
+db.log_cleanup_deleted: "log cleanup: deleted %{count} old logs"
+db.log_cleanup_error: "log cleanup: %{err}"
+db.log_count: "log_count: %{err}"
+db.log_writer_send_get: "log writer: send get: %{err}"
+db.log_append_batch: "log_append_batch: %{err}"
+db.log_delete_before: "log_delete_before: %{err}"
+db.log_total_size: "log_total_size: %{err}"
+db.log_delete_total: "log_delete_total: %{err}"
+db.log_page: "log_page: %{err}"
+
+# logd
+logd.create_dir: "create log file dir `%{path}`: %{err}"
+logd.spawn_writer: "spawn log file writer thread: %{err}"
+logd.writer_stopped: "log file writer stopped"
+logd.writer_send_first_get: "log file writer: send first get: %{err}"
+logd.writer_drop_overlong: "log file writer: dropping over-long log"
+logd.write: "log file write: %{err}"
+logd.cleanup_deleted_bytes: "log cleanup: deleted %{bytes} bytes of old log files"
+logd.cleanup_error: "log cleanup: %{err}"
+logd.flush: "log file flush: %{err}"
+logd.writer_send_get: "log file writer: send get: %{err}"
+logd.open_append: "open append `%{path}`: %{err}"
+logd.hello_encode: "log file hello encode: %{err}"
+logd.write_path: "write `%{path}`: %{err}"
+logd.flush_path: "flush `%{path}`: %{err}"
+logd.encode: "log file encode: %{err}"
+logd.rotate_flush: "log file rotate: flush before rotate: %{err}"
+logd.invalid_cleanup_time: "invalid log cleanup time `%{time}`: %{err}"
+logd.remove: "remove `%{path}`: %{err}"
+logd.read_dir: "read log file dir `%{path}`: %{err}"
+logd.read_dir_entry: "read log file dir entry: %{err}"
+logd.ignore_log_file: "ignore non-log file `%{name}`"
+logd.stat: "stat `%{path}`: %{err}"
+logd.file_too_large: "log file `%{path}` exceeds %{bytes} bytes, skipping"
+logd.open: "open `%{path}`: %{err}"
+logd.no_version_marker: "log file `%{path}` has no version marker, skipping"
+logd.read_version_marker: "read version marker `%{path}`: %{err}"
+logd.version_mismatch: "log file `%{path}` version mismatch (%{err}), skipping"
+logd.unrecognized_version_marker: "log file `%{path}` has unrecognized version marker (%{err}), skipping"
+logd.read: "read `%{path}`: %{err}"
+logd.invalid_log_json: "log file `%{path}` line %{line} is not valid log JSON: %{err}"
+logd.invalid_log_json_offset: "log file `%{path}` at offset %{offset} is not valid log JSON: %{err}"
+logd.invalid_log_cursor: "invalid log cursor"
+logd.cursor_file_missing: "base log file `%{name}.log` of the log cursor is missing or unusable"
+logd.flush_task: "log flush task failed: %{err}"
+logd.flush_src_failed: "log flush: wait for delivery to log batch thread failed"
+logd.flush_send: "log flush: %{err}"
+logd.batch_stopped: "log batch stopped"
+logd.drop_log: "log batch buffer full or stopped; dropping log"
+logd.spawn_batch: "spawn log batch thread: %{err}"
+logd.send_batch_out: "send log batch out: %{err}"
+logd.too_large: "log too large to buffer; dropping log"
+logd.buffer_count_full: "log buffer full (count); dropping oldest log"
+logd.buffer_size_full: "log buffer full (size); dropping oldest log"
+logd.send_clean: "log cleanup: send clean command: %{err}"
+logd.clean_task: "log cleanup: clean task failed: %{err}"
+logd.clean_running: "log cleanup: a cleanup is already running"
+logd.clean_size_check: "log auto clean: check log data size: %{err}"
+logd.clean_size_task: "log auto clean: check log data size task failed: %{err}"
+logd.db_path_unavailable: "log data path unavailable"
+logd.query_busy: "a log query is already running"
+logd.query_stopped: "log query process stopped"
+logd.proc_read: "read `%{name}` %{level}: %{err}"
+logd.utf8_decode_error: "utf-8 decode error (%{level})"
+
+# pa
+pa.connection_closed: "connection closed"
+pa.instance_not_running: "instance `%{name}` is not running (`%{transport}` not found)"
+pa.wait_message_timeout: "wait message exceeded %{ms} ms"
+pa.send_timeout: "send exceeded %{ms} ms"
+pa.flush_timeout: "flush exceeded %{ms} ms"
+pa.too_long: "message exceeds %{bytes} bytes"
+pa.invalid_utf8: "invalid utf-8: %{err}"
+pa.recv_timeout: "receive exceeded %{ms} ms"
+pa.spawn_empty: "spawn: empty command"
+pa.spawn: "spawn `%{name}`: %{err}"
+pa.install_sigterm: "install SIGTERM handler: %{err}"
+
+# sysd
+sysd.send_sysd_failed: "send sysd handle to connection tasks failed"
+sysd.send_conn_close_failed: "send conn close to server failed (server stopped)"
+sysd.server_sender_dropped_before_exit: "server sender dropped before exit"
+sysd.main_accept_stopped: "main accept task stopped unexpectedly"
+sysd.ro_accept_stopped: "ro accept task stopped unexpectedly"
+sysd.too_many_connections: "too many concurrent connections (max %{max})"
+sysd.accept_error: "accept: %{err}"
+sysd.handshake_timeout: "handshake timeout"
+sysd.handshake_recv: "handshake recv: %{err}"
+sysd.handshake_decode: "handshake decode: %{err}"
+sysd.handshake_version: "handshake version: %{err}"
+sysd.send_handshake_version: "send handshake version: %{err}"
+sysd.handshake_send: "handshake send: %{err}"
+sysd.handshake_encode: "handshake encode: %{err}"
+sysd.recv: "recv: %{err}"
+sysd.decode_command: "decode command: %{err}"
+sysd.readonly_modify: "read-only connection attempted a modifying command"
+sysd.send_command_failed: "send command to sysd failed (sysd stopped)"
+sysd.send_response: "send response: %{err}"
+sysd.encode_response: "encode response: %{err}"
+sysd.send_exit_failed: "send exit signal to sysd failed (sysd stopped)"
+sysd.exit_signal_stopped: "exit signal: sysd stopped before reply"
+sysd.exit_signal_not_started: "exit signal before sysd started"
+sysd.server_sender_dropped: "server sender dropped"
+sysd.main_accept_stopped_short: "main accept task stopped"
+sysd.ro_accept_stopped_short: "ro accept task stopped"
+sysd.server_stopped: "server stopped"
+sysd.instance_bind: "instance `%{name}` (%{transport}): %{err}"
+sysd.readonly_connection: "read-only connection"
+sysd.sysd_stopped: "sysd stopped"
+sysd.sysd_not_ready: "sysd not ready"
+sysd.route_stopped: "route stopped"
+sysd.route_send_failed: "send command to route failed: %{err}"
+sysd.write_exit_log: "write exit log: %{err}"
+sysd.flush_logs: "flush logs: %{err}"
+sysd.vacuum_database: "vacuum database: %{err}"
+sysd.exit_log_writer: "exit log writer: %{err}"
+sysd.startup_unavailable: "startup result unavailable, skipping exit flush/vacuum"
+sysd.send_startup_failed: "send startup result failed"
+sysd.send_startup_error: "send startup error to server failed: %{err}"
+sysd.send_limit_failed: "send limit to server failed: %{err}"
+sysd.send_sysd_handle_failed: "send sysd handle to server failed: %{err}"
+sysd.send_d_failed: "send LogD/UnitD to server failed: %{err}"
+sysd.send_start_target_failed: "send start-default-target failed (sysd stopped)"
+sysd.start_target: "start default target: %{err}"
+sysd.start_target_stopped: "start default target: sysd stopped before reply"
+sysd.startup_failed_exit: "startup failed during exit: %{err}"
+sysd.startup_stopped: "startup task stopped without result"
+sysd.startup_timeout: "timed out waiting for startup result during exit"
+sysd.exit_log: "pm-sysd-init exiting"
+sysd.start_log: "pm-sysd-init started"
+sysd.config_load_exceeded: "config load exceeded %{ms} ms, still waiting"
+sysd.pm_sysd_conf_unset: "PM_SYSD_CONF environment variable is not set"
+sysd.pm_sysd_conf_empty: "PM_SYSD_CONF is empty"
+sysd.config_json_too_large: "config JSON output exceeds %{bytes} bytes"
+sysd.exit_request_failed: "service `%{name}` exit request failed (ServiceD stopped)"
+sysd.exec_command_empty: "unit `%{name}` exec command is empty"
+sysd.service_op_busy: "service is running %{cur}, cannot run %{new}"
+sysd.service_op_preempted: "operation interrupted by higher priority %{op}"
+sysd.no_execreload: "Unit %{name} has no ExecReload."
+sysd.start_limit_hit: "start-limit-hit"
+sysd.service_failed: "service failed"
+sysd.execstart_exited: "ExecStart exited with status %{status}"
+sysd.subproc_started: "subproc `%{name}` started (pid %{pid})"
+sysd.subproc_exited: "subproc `%{name}` exited (code %{code})"
+sysd.subproc_exited_failed: "subproc `%{name}` exited abnormally (code %{code})"
+sysd.subproc_wait_failed: "subproc `%{name}` wait failed: %{err}"
+sysd.subproc_spawn_failed: "service `%{name}` subproc `%{sub}` spawn failed: %{err}"
+sysd.subproc_event_closed: "service `%{name}` subproc event channel closed"
+sysd.subproc_event_closed_sub: "subproc `%{name}` event channel closed"
+sysd.subproc_stopped: "subproc `%{name}` stopped"
+sysd.subproc_term_failed: "subproc `%{name}` graceful terminate failed: %{err}"
+sysd.subproc_kill_failed: "subproc `%{name}` force kill failed: %{err}"
+sysd.subproc_missing: "service `%{name}` subproc `%{sub}` not found"
+sysd.subproc_control_failed: "service `%{name}` subproc `%{sub}` control command failed: %{err}"
+sysd.execreload_failed: "service `%{name}` ExecReload failed"
+sysd.service_d_exiting: "service-d exiting"
+sysd.unsupported_operation: "unsupported operation"
+sysd.unit_start_limit_hit: "Unit %{name} start-limit-hit."
+sysd.unit_is_not_running: "Unit %{name} is not running."
+sysd.service_stopped: "service stopped"
+sysd.service_exiting: "service is exiting, please retry"
+sysd.service_stopping: "service is stopping, cannot run this command"
+sysd.unit_not_running: "Unit %{name} not running."
+sysd.reload_exited: "reload subprocess exited %{status}: %{err}"
+sysd.reload_output: "reload subprocess output: %{err}"
+sysd.config_load_timeout_kill: "config load timed out after %{ms} ms (kill reload subprocess: %{err})"
+sysd.config_load_timeout: "config load timed out after %{ms} ms"
+sysd.already_running: "already running"
+sysd.stop_all_units: "stop all units: %{err}"
+sysd.soft_reboot_requested: "soft-reboot requested"
+sysd.exit_requested: "exit requested"
+sysd.sysd_exiting: "sysd exiting"
+sysd.unitd_exiting: "unitd exiting"
+sysd.service_d_stopped: "ServiceD stopped"
+sysd.unit_d_stopped: "UnitD stopped"
+sysd.reload_unitd_stopped: "reload: UnitD stopped"
+sysd.send_write_db_done: "send write-db-done to UnitD actor failed (actor stopped)"
+sysd.send_exit_service_done: "send exit-service-done to UnitD actor failed (actor stopped)"
+sysd.send_self_failed: "send self command failed (UnitD stopped)"
+sysd.send_unit_command_failed: "send unit command to ServiceD failed (ServiceD stopped)"
+sysd.send_start_many_failed: "send start-many to ServiceD failed (ServiceD stopped)"
+sysd.send_exit_service_failed: "send exit to ServiceD failed (ServiceD stopped)"
+sysd.send_oneshot_reply_failed: "send oneshot reply failed (receiver dropped)"
+sysd.stopped_before_exit: "service `%{name}` stopped before exit command delivery"
+sysd.exit_no_handle: "service `%{name}` exit request without handle"
+sysd.stopped_before_command: "service `%{name}` stopped before command delivery"
+sysd.not_running: "service `%{name}` not running"
+sysd.stopped_before_broadcast: "service stopped before broadcast command delivery"
+sysd.stopped_before_start: "service `%{name}` stopped before start command delivery"
+sysd.stopped_before_stop: "service stopped before stop command delivery"
+sysd.stop_failed: "service stop failed: %{err}"
+sysd.stopped_before_stop_reply: "service stopped before stop reply"
+sysd.send_start_many_done: "send start-many-done to ServiceD actor failed (actor stopped)"
+sysd.command_failed: "service `%{name}` command failed: %{err}"
+sysd.send_exit_to_server: "send exit to server failed: %{err}"
+sysd.send_request_unitd: "send request to UnitD failed (UnitD stopped)"
+sysd.send_request_logd: "send request to LogD failed: %{err}"
+sysd.mark_exit_failed: "mark exit on server failed: %{err}"
+sysd.send_start_default_target_unitd: "send start-default-target to UnitD failed (UnitD stopped)"
+sysd.send_start_default_target_done: "send start-default-target-done to SysD actor failed (actor stopped)"
+sysd.send_exit_unitd: "send exit to UnitD failed (UnitD stopped)"
+sysd.send_exit_units_done: "send exit-units-done to SysD actor failed (actor stopped)"
+sysd.whoami_without_pid: "whoami without pid"
+sysd.unsupported_request: "unsupported request"
+sysd.unknown_target: "unknown target `%{target}`"
+sysd.cannot_operate_unit: "cannot operate unit `%{name}`"
+sysd.unit_masked: "Unit %{name} is masked."
+sysd.unit_not_exist_proceed: "Unit %{name} does not exist, proceeding anyway."
+sysd.cannot_enable_unknown_target: "unit `%{name}` cannot be enabled (unknown target `%{target}`)"
+sysd.pid_not_in_service: "PID %{pid} does not belong to any running service."
+
+# p_u
+p_u.bind: "bind `%{path}`: %{err}"
+p_u.connect: "connect `%{path}`: %{err}"
+p_u.current_exe: "current_exe: %{err}"
+p_u.soft_reboot_exec: "soft-reboot exec: %{err}"
+p_u.invalid_utf8: "invalid utf-8: %{err}"
+p_u.invalid_utf8_at_end: "invalid utf-8 at end: %{err}"
+
+# p_w
+p_w.create_replacement_pipe: "create replacement pipe `%{name}`: %{err}"
+p_w.pipe_connect: "pipe connect: %{err}"
+p_w.connect_pipe_not_found: "connect pipe `%{name}`: not found"
+p_w.connect_pipe_denied: "connect pipe `%{name}`: access denied"
+p_w.connect_pipe_error: "connect pipe `%{name}`: os error %{code}"
+p_w.create_pipe: "create pipe `%{name}`: %{err}"
+p_w.current_exe: "current_exe: %{err}"
+p_w.soft_reboot_spawn: "soft-reboot spawn: %{err}"
+p_w.dispatcher_initialized: "service dispatcher already initialized"
+p_w.start_dispatcher: "StartServiceCtrlDispatcherW: %{err}"
+p_w.register_handler: "RegisterServiceCtrlHandlerW: %{err}"
+p_w.service_body_failed: "service body failed: %{msg}"
+p_w.acp_unsupported: "acp: unsupported code page %{cp}"
+p_w.acp_decode_failed: "acp decode failed"

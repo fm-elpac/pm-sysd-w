@@ -9,3 +9,6 @@ use windows::Win32::Globalization::GetACP;
 pub fn get_acp() -> u16 {
     (unsafe { GetACP() }) as u16
 }
+
+#[cfg(test)]
+mod test;

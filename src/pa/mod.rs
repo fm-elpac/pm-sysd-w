@@ -34,6 +34,7 @@ mod test;
 pub use error::PaError;
 pub use init::{self_service_name, soft_reboot, spawn_signal_watch};
 pub use ipc::{Instance, IpcAcl, SysdClient, SysdConn, SysdListener, choose_transport, ipc_exists};
+pub(crate) use ipc::{recv_line, send_line};
 pub use proc::{NativeProc, SpawnOptions};
 
 /// 流式文本解码器.

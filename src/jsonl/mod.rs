@@ -24,21 +24,21 @@ mod req;
 mod res;
 mod util;
 
-#[cfg(test)]
-mod test;
-
 pub use error::JsonlError;
 pub use hello::{
     Hello, HelloData, PROTOCOL_VERSION, VERSION, VersionMismatch, check_version, decode_hello,
     encode_hello,
 };
-pub use log::{SdReqLogQuery, SdReqLogQueryFilter, SdReqLogRO, SdResLogItem, SdResLogPage};
+pub use log::{
+    SdLogCursor, SdReqLog, SdReqLogQuery, SdReqLogQueryFilter, SdReqLogRO, SdResLog, SdResLogClean,
+    SdResLogDataInfo, SdResLogI, SdResLogPage, SdResLogWithCursor,
+};
 pub use req::{
     SdReq, SdReqPagePos, SdReqSysd, SdReqUnit, SdReqUnitList, SdReqUnitOp, SdReqUnitOpRO,
     SdReqUnitRO, SdReqUnitd, SdReqUnitdRO, SdReqWhoami,
 };
 pub use res::{
-    SdRes, SdResPage, SdResServiceStatus, SdResTimerInfo, SdResTimerStatus, SdResUnitS,
+    SdRes, SdResErr, SdResPage, SdResServiceStatus, SdResTimerInfo, SdResTimerStatus, SdResUnitS,
     SdResUnitState, SdResUnitStatus, SdResWhoami, SdResWhoamiInit,
 };
 pub use util::{decode_frame, encode_frame};

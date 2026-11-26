@@ -1,4 +1,4 @@
-//! sysd 集成测试 公共工具 (通过公开句柄 `SysD` 驱动, 供各下级模块测试复用).
+//! sysd 集成测试公共工具 (通过 UnitD 公开句柄驱动, 供各下级模块测试复用).
 
 use std::{future::Future, pin::Pin};
 
@@ -6,23 +6,23 @@ use tokio::sync::oneshot;
 
 use crate::{
     conf::{self, limit::SysdLimit},
+    db::{DbLogQuery, LogPos},
     jsonl::{
-        SdReq, SdReqPagePos, SdReqUnit, SdReqUnitList, SdReqUnitOp, SdReqUnitOpRO, SdReqUnitRO,
-        SdReqUnitd, SdReqUnitdRO, SdRes, SdResServiceStatus, SdResUnitS, SdResUnitState,
-        SdResUnitStatus, SdResWhoamiInit,
+        SdReq, SdReqLogQuery, SdReqLogQueryFilter, SdReqLogRO, SdReqPagePos, SdReqUnit,
+        SdReqUnitList, SdReqUnitOp, SdReqUnitOpRO, SdReqUnitRO, SdReqUnitd, SdReqUnitdRO, SdRes,
+        SdResErr, SdResServiceStatus, SdResUnitS, SdResUnitState, SdResUnitStatus,
     },
-    logd::Logd,
+    logd::{LogD, LogdConf},
     sysu::{EnableSta, LoadSta, UnitSta},
     test::TempDir,
 };
 
 use super::{
-    Server, SysD, SysDM, SysdError,
-    init::Shutdown,
+    SysdError, UnitD, UnitDM,
     reload::{ReloadR, Reloader, assemble},
 };
 
-/// 测试用 Reloader: 直接解析配置文件, 不启动 `pm-sysd-init --reload` 子进程.
+/// 测试用 Reloader: 直接解析配置文件, 不启动 `pm-sysd-init --reload` 进程
 pub struct TestReloader;
 
 impl Reloader for TestReloader {
@@ -41,7 +41,7 @@ impl Reloader for TestReloader {
     }
 }
 
-/// 一个 立即成功退出 (退出码 0) 的 命令 (跨平台).
+/// 一个立即成功退出 (退出码 0) 的命令 (跨平台)
 pub fn ok_cmd() -> String {
     if cfg!(target_os = "windows") {
         "cmd /c exit 0".to_string()
@@ -50,7 +50,7 @@ pub fn ok_cmd() -> String {
     }
 }
 
-/// 一个 立即失败退出 (退出码 1) 的 命令 (跨平台).
+/// 一个立即失败退出 (退出码 1) 的命令 (跨平台)
 pub fn fail_cmd() -> String {
     if cfg!(target_os = "windows") {
         "cmd /c exit 1".to_string()
@@ -59,8 +59,24 @@ pub fn fail_cmd() -> String {
     }
 }
 
-/// 一个 长时间运行 的 命令 (跨平台, 用于 保持 service active).
+/// 一个持续运行的命令 (跨平台, 用于保持 service active).
+///
+/// Windows 上 `term` 是空操作, 停止 service 需要等待进程自然退出. 因此这里
+/// 默认使用约 1 秒的短命令, 避免每次 stop 都等待 60 秒.
+/// 需要长时间保持运行的测试请使用 [`run_cmd_long`].
 pub fn run_cmd() -> String {
+    if cfg!(target_os = "windows") {
+        "ping -n 2 127.0.0.1".to_string()
+    } else {
+        "sleep 60".to_string()
+    }
+}
+
+/// 一个长期运行的命令 (跨平台).
+///
+/// 仅用于不会等待 `stop` 的场景: 测试结束由 drop 终止进程, 或者进程会被
+/// `kill` 立即中断 (例如 `ExecStop`).
+pub fn run_cmd_long() -> String {
     if cfg!(target_os = "windows") {
         "ping -n 60 127.0.0.1".to_string()
     } else {
@@ -68,7 +84,7 @@ pub fn run_cmd() -> String {
     }
 }
 
-/// 一个 短时间运行后 成功退出 的 命令 (跨平台, 用于 oneshot 启动后 短暂 active).
+/// 一个短时间运行后成功退出的命令 (跨平台, 用于 oneshot 启动后短暂 active)
 pub fn slow_ok_cmd() -> String {
     if cfg!(target_os = "windows") {
         "cmd /c ping -n 2 127.0.0.1".to_string()
@@ -77,7 +93,7 @@ pub fn slow_ok_cmd() -> String {
     }
 }
 
-/// 一条 同时向 stdout / stderr 各输出一行 的 命令 (跨平台).
+/// 一条同时向 stdout / stderr 各输出一行的命令 (跨平台)
 pub fn out_err_cmd() -> String {
     if cfg!(target_os = "windows") {
         "cmd /c echo hello & echo oops 1>&2".to_string()
@@ -86,12 +102,12 @@ pub fn out_err_cmd() -> String {
     }
 }
 
-/// 带 `ExecReload` 的 额外配置 (跨平台).
+/// 带 `ExecReload` 的额外配置 (跨平台)
 pub fn reload_extra() -> String {
     format!(r#""env:Service.ExecReload" = "{}""#, ok_cmd())
 }
 
-/// 把 字符串 转义为 TOML 基本字符串 (转义 `\` 与 `"`).
+/// 把字符串转义为 TOML 基本字符串 (转义 `\` 与 `"`)
 pub fn toml_str(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -104,7 +120,7 @@ pub fn toml_str(s: &str) -> String {
     out
 }
 
-/// 单个 unit 的 配置文本 (`ExecStart` 可指定, `extra` 追加其它 `env:` 字段).
+/// 单个 unit 的配置文本 (`ExecStart` 可指定, `extra` 追加其它 `env:` 字段)
 pub fn unit_conf(exec_start: &str, extra: &str) -> String {
     format!(
         r#"pm_tc = 1
@@ -119,7 +135,7 @@ pub fn unit_conf(exec_start: &str, extra: &str) -> String {
     )
 }
 
-/// 多个 unit 的 配置文本 (每个 unit 指定 名称 与 `Install.WantedBy`).
+/// 多个 unit 的配置文本 (每个 unit 指定名称与 `Install.WantedBy`)
 pub fn multi_units(units: &[(&str, &str)]) -> String {
     let mut s = String::from("pm_tc = 1\n\n");
     for (name, wanted_by) in units {
@@ -133,27 +149,14 @@ pub fn multi_units(units: &[(&str, &str)]) -> String {
     s
 }
 
-/// 写入 配置 并 构造 [`SysD`], 返回 (sysd, logd, 临时目录).
-pub fn make_sysd(text: &str) -> (SysD, Logd, TempDir) {
-    let (sysd, logd, dir, _exit_rx) = make_sysd_with_exit(text);
-    (sysd, logd, dir)
-}
-
-/// 写入 配置 并 构造 [`SysD`], 同时返回 退出信号 接收端.
-pub fn make_sysd_with_exit(
-    text: &str,
-) -> (
-    SysD,
-    Logd,
-    TempDir,
-    oneshot::Receiver<Result<Shutdown, SysdError>>,
-) {
+/// 写入配置并构造 [`UnitD`], 返回 (unitd, logd, 临时目录)
+pub fn make_sysd(text: &str) -> (UnitD, LogD, TempDir) {
     let dir = TempDir::new("sysd");
     let conf_path = dir.path().join("c.toml");
     std::fs::write(&conf_path, text).unwrap();
     let conf_path = conf_path.to_string_lossy().into_owned();
 
-    // 在独立线程的 runtime 中执行异步加载 (测试辅助, 不经过生产 subprocess 路径).
+    // 在独立线程的 runtime 中执行异步加载 (测试辅助, 不经过生产 subprocess 路径)
     let load_path = conf_path.clone();
     let (load, db) = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -166,55 +169,58 @@ pub fn make_sysd_with_exit(
     .unwrap()
     .unwrap();
 
-    let logd = Logd::new(db.clone(), &SysdLimit::default());
-
-    // 构造一个只用于捕获退出结果的 Server (不绑定 IPC, 也不接受连接).
-    let instance = crate::pa::Instance::Machine(format!("sysd_test_{}", std::process::id()));
-    let (server, sender) = Server::new(instance, SysdLimit::default());
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<Result<Shutdown, SysdError>>();
-    tokio::spawn(async move {
-        let r = server.loop_accept().await;
-        let _ = shutdown_tx.send(r);
-    });
-
-    let whoami = SdResWhoamiInit {
-        instance_type: "machine".to_string(),
-        instance_name: "sysd_test".to_string(),
-        pid: std::process::id(),
-        service_name: None,
+    let limit = SysdLimit::default();
+    let logd_conf = LogdConf {
+        db_log_path: load.conf.db_log_path.clone(),
+        db_log_no_index: load.conf.db_log_no_index,
+        log_file_dir: load.conf.log_file_dir.clone(),
+        log_file_byte: load.conf.log_file_byte,
+        log_total_byte: load.conf.log_total_byte,
+        log_clean_interval: load.conf.log_clean_interval,
+        log_clean_size_interval: load.conf.log_clean_size_interval,
+        log_retention: load.conf.log_retention,
     };
+    let logd = LogD::spawn(&limit, &logd_conf).unwrap();
 
-    let sysd = SysD::spawn(
+    let unitd = UnitD::spawn(
         db,
         logd.clone(),
-        &conf_path,
+        conf_path,
         load,
-        sender,
         Box::new(TestReloader),
-        whoami,
-        &SysdLimit::default(),
+        &limit,
     );
-    (sysd, logd, dir, shutdown_rx)
+    (unitd, logd, dir)
 }
 
-/// 执行 一条 ctl 命令, 返回 响应.
-pub async fn handle(sysd: &SysD, cmd: &SdReq) -> SdRes {
+/// 执行一条 ctl 命令, 返回响应
+pub async fn handle(unitd: &UnitD, cmd: &SdReq) -> SdRes {
     let (tx, rx) = oneshot::channel();
-    sysd.send(SysDM::SdReq(cmd.clone(), tx)).await.unwrap();
+    unitd.send(UnitDM::SdReq(cmd.clone(), tx)).await.unwrap();
     rx.await
-        .unwrap_or_else(|_| SdRes::Err("sysd stopped".to_string()))
+        .unwrap_or_else(|_| SdRes::Err(SdResErr::M("unitd stopped".to_string())))
 }
 
-/// 把 `SdRes` 转换为 `Result<(), SysdError>`.
+/// 启动默认 target, 返回命令结果
+pub async fn start_default_target(unitd: &UnitD) -> Result<(), SysdError> {
+    let (tx, rx) = oneshot::channel();
+    if unitd.send(UnitDM::StartDefaultTarget(tx)).await.is_err() {
+        return Err(SysdError::Failed("unitd stopped".to_string()));
+    }
+    rx.await
+        .unwrap_or_else(|_| Err(SysdError::Failed("unitd stopped".to_string())))
+}
+
+/// 把 `SdRes` 转换为 `Result<(), SysdError>`
 pub fn ok(resp: SdRes) -> Result<(), SysdError> {
     match resp {
         SdRes::Ok(_) => Ok(()),
-        SdRes::Err(message) => Err(SysdError::Failed(message)),
+        SdRes::Err(e) => Err(SysdError::Failed(e.msg())),
         other => panic!("unexpected response: {:?}", other),
     }
 }
 
-/// 构造 针对 单个 unit 的 修改 请求.
+/// 构造针对单个 unit 的修改请求
 pub fn unit(name: &str, op: SdReqUnitOp) -> SdReqUnit {
     SdReqUnit {
         name: name.to_string(),
@@ -222,7 +228,7 @@ pub fn unit(name: &str, op: SdReqUnitOp) -> SdReqUnit {
     }
 }
 
-/// 构造 针对 单个 unit 的 只读查询 请求.
+/// 构造针对单个 unit 的只读查询请求
 pub fn unit_ro(name: &str, op: SdReqUnitOpRO) -> SdReqUnitRO {
     SdReqUnitRO {
         name: name.to_string(),
@@ -230,89 +236,97 @@ pub fn unit_ro(name: &str, op: SdReqUnitOpRO) -> SdReqUnitRO {
     }
 }
 
-pub async fn svc_start(sysd: &SysD, name: &str) -> Result<(), SysdError> {
-    ok(handle(sysd, &SdReq::Unit(unit(name, SdReqUnitOp::Start))).await)
+pub async fn svc_start(unitd: &UnitD, name: &str) -> Result<(), SysdError> {
+    ok(handle(unitd, &SdReq::Unit(unit(name, SdReqUnitOp::Start))).await)
 }
 
-pub async fn svc_stop(sysd: &SysD, name: &str) -> Result<(), SysdError> {
-    ok(handle(sysd, &SdReq::Unit(unit(name, SdReqUnitOp::Stop))).await)
+pub async fn svc_stop(unitd: &UnitD, name: &str) -> Result<(), SysdError> {
+    ok(handle(unitd, &SdReq::Unit(unit(name, SdReqUnitOp::Stop))).await)
 }
 
-pub async fn svc_restart(sysd: &SysD, name: &str) -> Result<(), SysdError> {
-    ok(handle(sysd, &SdReq::Unit(unit(name, SdReqUnitOp::Restart))).await)
+pub async fn svc_restart(unitd: &UnitD, name: &str) -> Result<(), SysdError> {
+    ok(handle(unitd, &SdReq::Unit(unit(name, SdReqUnitOp::Restart))).await)
 }
 
-pub async fn svc_try_restart(sysd: &SysD, name: &str) -> Result<(), SysdError> {
-    ok(handle(sysd, &SdReq::Unit(unit(name, SdReqUnitOp::TryRestart))).await)
+pub async fn svc_try_restart(unitd: &UnitD, name: &str) -> Result<(), SysdError> {
+    ok(handle(unitd, &SdReq::Unit(unit(name, SdReqUnitOp::TryRestart))).await)
 }
 
-pub async fn svc_reload(sysd: &SysD, name: &str) -> Result<(), SysdError> {
-    ok(handle(sysd, &SdReq::Unit(unit(name, SdReqUnitOp::Reload))).await)
+pub async fn svc_reload(unitd: &UnitD, name: &str) -> Result<(), SysdError> {
+    ok(handle(unitd, &SdReq::Unit(unit(name, SdReqUnitOp::Reload))).await)
 }
 
-pub async fn svc_reload_or_restart(sysd: &SysD, name: &str) -> Result<(), SysdError> {
-    ok(handle(sysd, &SdReq::Unit(unit(name, SdReqUnitOp::ReloadOrRestart))).await)
-}
-
-pub async fn svc_try_reload_or_restart(sysd: &SysD, name: &str) -> Result<(), SysdError> {
+pub async fn svc_reload_or_restart(unitd: &UnitD, name: &str) -> Result<(), SysdError> {
     ok(handle(
-        sysd,
+        unitd,
+        &SdReq::Unit(unit(name, SdReqUnitOp::ReloadOrRestart)),
+    )
+    .await)
+}
+
+pub async fn svc_try_reload_or_restart(unitd: &UnitD, name: &str) -> Result<(), SysdError> {
+    ok(handle(
+        unitd,
         &SdReq::Unit(unit(name, SdReqUnitOp::TryReloadOrRestart)),
     )
     .await)
 }
 
-pub async fn svc_kill(sysd: &SysD, name: &str) -> Result<(), SysdError> {
-    ok(handle(sysd, &SdReq::Unit(unit(name, SdReqUnitOp::Kill))).await)
+pub async fn svc_kill(unitd: &UnitD, name: &str) -> Result<(), SysdError> {
+    ok(handle(unitd, &SdReq::Unit(unit(name, SdReqUnitOp::Kill))).await)
 }
 
-pub async fn svc_reset_failed(sysd: &SysD, name: Option<&str>) -> Result<(), SysdError> {
+pub async fn svc_reset_failed(unitd: &UnitD, name: Option<&str>) -> Result<(), SysdError> {
     ok(handle(
-        sysd,
+        unitd,
         &SdReq::Unit(unit(name.unwrap_or(""), SdReqUnitOp::ResetFailed)),
     )
     .await)
 }
 
-pub async fn unit_enable(sysd: &SysD, name: &str, now: bool) -> Result<(), SysdError> {
-    ok(handle(sysd, &SdReq::Unit(unit(name, SdReqUnitOp::Enable { now }))).await)
+pub async fn unit_enable(unitd: &UnitD, name: &str, now: bool) -> Result<(), SysdError> {
+    ok(handle(unitd, &SdReq::Unit(unit(name, SdReqUnitOp::Enable { now }))).await)
 }
 
-pub async fn unit_disable(sysd: &SysD, name: &str, now: bool) -> Result<(), SysdError> {
-    ok(handle(sysd, &SdReq::Unit(unit(name, SdReqUnitOp::Disable { now }))).await)
+pub async fn unit_disable(unitd: &UnitD, name: &str, now: bool) -> Result<(), SysdError> {
+    ok(handle(
+        unitd,
+        &SdReq::Unit(unit(name, SdReqUnitOp::Disable { now })),
+    )
+    .await)
 }
 
-pub async fn unit_reenable(sysd: &SysD, name: &str) -> Result<(), SysdError> {
-    ok(handle(sysd, &SdReq::Unit(unit(name, SdReqUnitOp::Reenable))).await)
+pub async fn unit_reenable(unitd: &UnitD, name: &str) -> Result<(), SysdError> {
+    ok(handle(unitd, &SdReq::Unit(unit(name, SdReqUnitOp::Reenable))).await)
 }
 
-pub async fn unit_mask(sysd: &SysD, name: &str, now: bool) -> Result<(), SysdError> {
-    ok(handle(sysd, &SdReq::Unit(unit(name, SdReqUnitOp::Mask { now }))).await)
+pub async fn unit_mask(unitd: &UnitD, name: &str, now: bool) -> Result<(), SysdError> {
+    ok(handle(unitd, &SdReq::Unit(unit(name, SdReqUnitOp::Mask { now }))).await)
 }
 
-pub async fn unit_unmask(sysd: &SysD, name: &str) -> Result<(), SysdError> {
-    ok(handle(sysd, &SdReq::Unit(unit(name, SdReqUnitOp::Unmask))).await)
+pub async fn unit_unmask(unitd: &UnitD, name: &str) -> Result<(), SysdError> {
+    ok(handle(unitd, &SdReq::Unit(unit(name, SdReqUnitOp::Unmask))).await)
 }
 
-pub async fn unit_preset(sysd: &SysD, name: &str) -> Result<(), SysdError> {
-    ok(handle(sysd, &SdReq::Unit(unit(name, SdReqUnitOp::Preset))).await)
+pub async fn unit_preset(unitd: &UnitD, name: &str) -> Result<(), SysdError> {
+    ok(handle(unitd, &SdReq::Unit(unit(name, SdReqUnitOp::Preset))).await)
 }
 
-pub async fn daemon_reload(sysd: &SysD) -> Result<(), SysdError> {
-    ok(handle(sysd, &SdReq::UnitD(SdReqUnitd::DaemonReload)).await)
+pub async fn daemon_reload(unitd: &UnitD) -> Result<(), SysdError> {
+    ok(handle(unitd, &SdReq::UnitD(SdReqUnitd::DaemonReload)).await)
 }
 
-pub async fn status(sysd: &SysD, name: &str) -> Result<SdResUnitStatus, SysdError> {
-    match handle(sysd, &SdReq::UnitRO(unit_ro(name, SdReqUnitOpRO::Status))).await {
+pub async fn status(unitd: &UnitD, name: &str) -> Result<SdResUnitStatus, SysdError> {
+    match handle(unitd, &SdReq::UnitRO(unit_ro(name, SdReqUnitOpRO::Status))).await {
         SdRes::Status(status) => Ok(status),
-        SdRes::Err(message) => Err(SysdError::Failed(message)),
+        SdRes::Err(e) => Err(SysdError::Failed(e.msg())),
         other => panic!("unexpected response: {:?}", other),
     }
 }
 
-pub async fn unit_state(sysd: &SysD, name: &str) -> Option<SdResUnitState> {
+pub async fn unit_state(unitd: &UnitD, name: &str) -> Option<SdResUnitState> {
     match handle(
-        sysd,
+        unitd,
         &SdReq::UnitRO(unit_ro(name, SdReqUnitOpRO::UnitState)),
     )
     .await
@@ -322,12 +336,12 @@ pub async fn unit_state(sysd: &SysD, name: &str) -> Option<SdResUnitState> {
     }
 }
 
-pub async fn list_units(sysd: &SysD) -> Vec<SdResUnitState> {
+pub async fn list_units(unitd: &UnitD) -> Vec<SdResUnitState> {
     let mut cursor: Option<String> = None;
     let mut all = Vec::new();
     loop {
         let resp = handle(
-            sysd,
+            unitd,
             &SdReq::UnitdRO(SdReqUnitdRO::ListUnits(SdReqUnitList {
                 limit: u32::MAX,
                 cursor: cursor.clone(),
@@ -348,15 +362,15 @@ pub async fn list_units(sysd: &SysD) -> Vec<SdResUnitState> {
     }
 }
 
-pub async fn config(sysd: &SysD, name: &str) -> Result<conf::Unit, SysdError> {
-    match handle(sysd, &SdReq::UnitRO(unit_ro(name, SdReqUnitOpRO::Config))).await {
+pub async fn config(unitd: &UnitD, name: &str) -> Result<conf::Unit, SysdError> {
+    match handle(unitd, &SdReq::UnitRO(unit_ro(name, SdReqUnitOpRO::Config))).await {
         SdRes::Config(config) => Ok(config),
-        SdRes::Err(message) => Err(SysdError::Failed(message)),
+        SdRes::Err(e) => Err(SysdError::Failed(e.msg())),
         other => panic!("unexpected response: {:?}", other),
     }
 }
 
-/// 从 `status` 结果中取出 service 特有状态 (当前版本 status 只可能是 service).
+/// 从 `status` 结果中取出 service 特有状态 (当前版本 status 只可能是 service)
 pub fn service_status(st: &SdResUnitStatus) -> &SdResServiceStatus {
     match &st.s {
         SdResUnitS::Service(s) => s,
@@ -364,29 +378,29 @@ pub fn service_status(st: &SdResUnitStatus) -> &SdResServiceStatus {
     }
 }
 
-pub async fn list_dependencies(sysd: &SysD, name: &str) -> Result<Vec<String>, SysdError> {
+pub async fn list_dependencies(unitd: &UnitD, name: &str) -> Result<Vec<String>, SysdError> {
     match handle(
-        sysd,
+        unitd,
         &SdReq::UnitRO(unit_ro(name, SdReqUnitOpRO::ListDependencies)),
     )
     .await
     {
         SdRes::Dependencies(page) => Ok(page.list),
-        SdRes::Err(message) => Err(SysdError::Failed(message)),
+        SdRes::Err(e) => Err(SysdError::Failed(e.msg())),
         other => panic!("unexpected response: {:?}", other),
     }
 }
 
-pub async fn get_default(sysd: &SysD) -> String {
-    match handle(sysd, &SdReq::UnitdRO(SdReqUnitdRO::GetDefault)).await {
+pub async fn get_default(unitd: &UnitD) -> String {
+    match handle(unitd, &SdReq::UnitdRO(SdReqUnitdRO::GetDefault)).await {
         SdRes::DefaultTarget(target) => target,
         other => panic!("unexpected response: {:?}", other),
     }
 }
 
-pub async fn set_default(sysd: &SysD, name: &str) -> Result<(), SysdError> {
+pub async fn set_default(unitd: &UnitD, name: &str) -> Result<(), SysdError> {
     ok(handle(
-        sysd,
+        unitd,
         &SdReq::UnitD(SdReqUnitd::SetDefault {
             target: name.into(),
         }),
@@ -394,30 +408,30 @@ pub async fn set_default(sysd: &SysD, name: &str) -> Result<(), SysdError> {
     .await)
 }
 
-pub async fn is_active(sysd: &SysD, name: &str) -> bool {
-    status(sysd, name).await.unwrap().active == UnitSta::Active
+pub async fn is_active(unitd: &UnitD, name: &str) -> bool {
+    status(unitd, name).await.unwrap().active == UnitSta::Active
 }
 
-pub async fn is_failed(sysd: &SysD, name: &str) -> bool {
-    status(sysd, name).await.unwrap().active == UnitSta::Failed
+pub async fn is_failed(unitd: &UnitD, name: &str) -> bool {
+    status(unitd, name).await.unwrap().active == UnitSta::Failed
 }
 
-pub async fn unit_enabled(sysd: &SysD, name: &str) -> bool {
-    unit_state(sysd, name).await.unwrap().enable == EnableSta::Enabled
+pub async fn unit_enabled(unitd: &UnitD, name: &str) -> bool {
+    unit_state(unitd, name).await.unwrap().enable == EnableSta::Enabled
 }
 
-pub async fn unit_masked(sysd: &SysD, name: &str) -> bool {
-    unit_state(sysd, name).await.unwrap().load == LoadSta::Masked
+pub async fn unit_masked(unitd: &UnitD, name: &str) -> bool {
+    unit_state(unitd, name).await.unwrap().load == LoadSta::Masked
 }
 
-/// 反复执行 谓词 直到满足 (超时 则 panic).
-pub async fn pump_until<F>(sysd: &SysD, mut pred: F)
+/// 反复执行谓词直到满足 (超时则 panic)
+pub async fn pump_until<F>(unitd: &UnitD, mut pred: F)
 where
-    F: FnMut(&SysD) -> Pin<Box<dyn Future<Output = bool> + '_>>,
+    F: FnMut(&UnitD) -> Pin<Box<dyn Future<Output = bool> + '_>>,
 {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        if pred(sysd).await {
+        if pred(unitd).await {
             return;
         }
         if std::time::Instant::now() > deadline {
@@ -427,21 +441,51 @@ where
     }
 }
 
-/// 反复读取 unit 日志, 直到 同时出现 指定 stdout / stderr 记录 (超时 则 panic).
-pub async fn wait_stdout_stderr(logd: &Logd, unit: &str, out: &str, err: &str) {
+/// 反复读取 unit 日志, 直到同时出现指定 stdout / stderr 记录 (超时则 panic)
+pub async fn wait_stdout_stderr(logd: &LogD, unit: &str, out: &str, err: &str) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        let entries = logd
-            .page_entries(None, Some(unit), false, SdReqPagePos::End(0), 200)
+        let (tx, rx) = oneshot::channel();
+        logd.send(
+            SdReq::LogRO(SdReqLogRO::Query(SdReqLogQuery {
+                filter: SdReqLogQueryFilter {
+                    unit: Some(unit.to_string()),
+                },
+                pos: SdReqPagePos::End(0),
+                asc: false,
+                limit: 200,
+            })),
+            false,
+            false,
+            tx,
+        )
+        .await
+        .unwrap();
+        let resp = rx
             .await
+            .unwrap_or_else(|_| SdRes::Err(SdResErr::M("logd stopped".to_string())));
+        let path = match resp {
+            SdRes::Logs(res) => res
+                .di
+                .db_log_path
+                .expect("log query response missing db_log_path"),
+            other => panic!("unexpected response: {:?}", other),
+        };
+
+        // 普通连接下 init 不查询日志, 由客户端 (pm-sysd-log) 自行打开数据库查询.
+        // 测试同样直接查询日志数据库.
+        let q = DbLogQuery::open(&path);
+        let entries = q
+            .page(Some(unit), false, LogPos::End(0), 200, usize::MAX)
             .unwrap()
             .entries;
+
         let has_out = entries
             .iter()
-            .any(|e| e.level == "stdout" && e.msg.contains(out));
+            .any(|e| e.1.level == "stdout" && e.1.msg.contains(out));
         let has_err = entries
             .iter()
-            .any(|e| e.level == "stderr" && e.msg.contains(err));
+            .any(|e| e.1.level == "stderr" && e.1.msg.contains(err));
         if has_out && has_err {
             return;
         }

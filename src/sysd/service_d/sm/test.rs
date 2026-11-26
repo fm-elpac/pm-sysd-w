@@ -2,7 +2,7 @@
 
 use crate::{
     conf::{Install, RestartPolicy, Service, ServiceType, Unit, UnitType, Win},
-    jsonl::{SdReqUnitOp, SdRes},
+    jsonl::{SdReqUnitOp, SdRes, SdResErr},
     sysd::service_s::ServiceStatus,
 };
 
@@ -17,6 +17,8 @@ fn service_unit(name: &str) -> Unit {
         description: String::new(),
         start_limit_interval_sec: 0,
         start_limit_burst: 0,
+        log_rate_limit_interval_sec: 30,
+        log_rate_limit_burst: 10000,
         service: Service {
             service_type: ServiceType::Simple,
             exec_start: vec![vec!["true".to_string()]],
@@ -89,7 +91,7 @@ fn sm_stop_unknown_replies_not_found() {
     )));
     assert_eq!(out.len(), 1);
     assert!(
-        matches!(&out[0], SmOutput::Reply(SdRes::Err(m)) if m == "Unit nope.service not found.")
+        matches!(&out[0], SmOutput::Reply(SdRes::Err(SdResErr::UnitNotFound(name))) if name == "nope.service")
     );
 }
 
@@ -148,7 +150,9 @@ fn sm_stopping_rejects_unit() {
         Some(service_unit("t.service")),
     )));
     assert_eq!(out.len(), 1);
-    assert!(matches!(&out[0], SmOutput::Reply(SdRes::Err(m)) if m == "service-d exiting"));
+    assert!(
+        matches!(&out[0], SmOutput::Reply(SdRes::Err(SdResErr::M(m))) if m == "service-d exiting")
+    );
 }
 
 #[test]

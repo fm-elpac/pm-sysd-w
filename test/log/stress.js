@@ -17,6 +17,8 @@
 //   --rate-duration=N  限速搜索中每次运行的秒数 (默认 10)
 //   --rate-iters=N     限速二分搜索最大迭代次数 (默认 12)
 //   --sample-ms=N      内存采样间隔 (默认 200)
+//   --store=db|file|null  日志存储后端 (默认 db), db 为 sqlite, file 为日志文件,
+//                          null 为 debug 空写入线程 (只统计不落盘)
 //   --no-index         测试全程关闭数据库日志表索引 (SYSD_DB_LOG_NO_INDEX=1)
 //   --keep             保留临时目录用于排查
 //
@@ -34,6 +36,7 @@ const {
   DEFAULT_SAMPLE_MS,
   sleep,
   run,
+  waitForText,
   spawnLong,
   findBinary,
   buildEnv,
@@ -41,6 +44,9 @@ const {
   waitReady,
   readProduced,
   readDbStats,
+  readFileStats,
+  readNullStats,
+  readInitPid,
   startRssSampler,
   countDrops,
   fmt,
@@ -59,6 +65,9 @@ const TMP_BASE = path.join(REPO_ROOT, "tmp");
 fs.mkdirSync(TMP_BASE, { recursive: true });
 const TMP_ROOT = fs.mkdtempSync(path.join(TMP_BASE, "log-stress-"));
 
+// 多 service 场景在 soft-reboot 后, 以此行为测试开始时间.
+const REACHED_DEFAULT_TARGET = "[  OK  ] Reached target default.target.";
+
 let scenarioIndex = 0;
 function nextIndex() {
   return scenarioIndex++;
@@ -73,6 +82,7 @@ function parseArgs(argv) {
     rateDuration: 10,
     rateIters: 12,
     sampleMs: DEFAULT_SAMPLE_MS,
+    store: "db",
     noIndex: false,
   };
   for (const a of argv) {
@@ -82,6 +92,8 @@ function parseArgs(argv) {
       opts.noIndex = true;
     } else if (a.startsWith("--type=")) {
       opts.type = a.slice("--type=".length);
+    } else if (a.startsWith("--store=")) {
+      opts.store = a.slice("--store=".length);
     } else if (a.startsWith("--duration=")) {
       opts.duration = Number(a.slice("--duration=".length));
     } else if (a.startsWith("--scenario=")) {
@@ -102,6 +114,11 @@ function parseArgs(argv) {
     console.error(
       `--type must be one of: default, tune, long, rate, all (got ${opts.type})`,
     );
+    process.exit(2);
+  }
+
+  if (!["db", "file", "null"].includes(opts.store)) {
+    console.error(`--store must be one of: db, file, null (got ${opts.store})`);
     process.exit(2);
   }
 
@@ -134,10 +151,15 @@ function applyDurationAndFilter(list, opts) {
 async function runScenario(scenario, index, bins, opts = {}) {
   const dir = fs.mkdtempSync(path.join(TMP_ROOT, `${scenario.name}-`));
   const machine = `ls${Date.now().toString(36)}${index}`;
-  const { confPath, dbPath } = buildConfig(scenario, dir, {
+  const { confPath, dbPath, logDir } = buildConfig(scenario, dir, {
     noIndex: opts.noIndex,
+    store: opts.store,
   });
-  const env = buildEnv(scenario.env);
+  // null 模式通过进程环境变量启用 debug 空写入线程, 并开启 debug 日志以便解析统计.
+  const scenarioEnv = opts.store === "null"
+    ? { ...scenario.env, SYSD_DEBUG_LOG_NULL: "1", RUST_LOG: "debug" }
+    : scenario.env;
+  const env = buildEnv(scenarioEnv);
 
   console.log(`[开始] ${scenario.name}: ${new Date().toISOString()}`);
 
@@ -160,24 +182,117 @@ async function runScenario(scenario, index, bins, opts = {}) {
   }
 
   const sampleMemory = opts.sampleMemory !== false;
+  // Windows soft-reboot 会更换 init 进程 pid, 采样器按 getter 读取当前 pid.
+  let currentInitPid = init.pid;
   const sampler = sampleMemory
-    ? startRssSampler(init.pid, opts.sampleMs || DEFAULT_SAMPLE_MS)
+    ? startRssSampler(() => currentInitPid, opts.sampleMs || DEFAULT_SAMPLE_MS)
     : null;
 
-  const t0 = Date.now();
+  let t0 = null;
+  let startFailures = 0;
+  let softRebootCode = null;
 
-  const starts = [];
-  for (let i = 0; i < scenario.services; i++) {
-    starts.push(
-      run(
-        bins.ctl,
-        ["--machine=" + machine, "start", `stress-${i}.service`],
-        { cwd: dir },
-      ),
+  if (scenario.services === 1) {
+    t0 = Date.now();
+    const r = await run(
+      bins.ctl,
+      ["--machine=" + machine, "start", "stress-0.service"],
+      { cwd: dir },
     );
+    if (r.code !== 0) {
+      startFailures = 1;
+      console.log(`    start stress-0.service failed: code ${r.code}`);
+      console.log(`    ctl stderr:\n${r.stderr}`);
+    }
+  } else {
+    // 先等待首次启动完成 (首次 default.target 已输出), 再 enable + soft-reboot,
+    // 这样后续按 stdout 长度等待的是第二次 target 行, 不会误匹配首次启动.
+    const first = await waitForText(
+      () => init.stdout(),
+      REACHED_DEFAULT_TARGET,
+      60000,
+      0,
+    );
+    if (!first.found) {
+      init.child.kill("SIGKILL");
+      if (sampler) {
+        sampler.stop();
+      }
+      console.log(`[结束] ${scenario.name}: ${new Date().toISOString()}`);
+      return {
+        name: scenario.name,
+        error: "default.target not reached on first start within 60s",
+        initStderr: init.stderr(),
+        initStdout: init.stdout(),
+        initCode: null,
+        softRebootCode: null,
+      };
+    }
+
+    const enables = [];
+    for (let i = 0; i < scenario.services; i++) {
+      enables.push(
+        run(
+          bins.ctl,
+          ["--machine=" + machine, "enable", `stress-${i}.service`],
+          { cwd: dir },
+        ),
+      );
+    }
+    const enableResults = await Promise.all(enables);
+    startFailures = enableResults.filter((r) => r.code !== 0).length;
+    for (let i = 0; i < enableResults.length; i++) {
+      const r = enableResults[i];
+      if (r.code !== 0) {
+        console.log(`    enable stress-${i}.service failed: code ${r.code}`);
+        console.log(`    ctl stderr:\n${r.stderr}`);
+      }
+    }
+
+    // 记下 soft-reboot 之前的 stdout 长度, 避免匹配到首次启动时的那一行.
+    const stdoutBase = init.stdout().length;
+    const sr = await run(
+      bins.ctl,
+      ["--machine=" + machine, "soft-reboot"],
+      { cwd: dir },
+    );
+    softRebootCode = sr.code;
+
+    const reached = await waitForText(
+      () => init.stdout(),
+      REACHED_DEFAULT_TARGET,
+      60000,
+      stdoutBase,
+    );
+    if (!reached.found) {
+      init.child.kill("SIGKILL");
+      if (sampler) {
+        sampler.stop();
+      }
+      console.log(`[结束] ${scenario.name}: ${new Date().toISOString()}`);
+      return {
+        name: scenario.name,
+        error: "default.target not reached after soft-reboot within 60s",
+        initStderr: init.stderr(),
+        initStdout: init.stdout(),
+        initCode: null,
+        softRebootCode,
+      };
+    }
+    t0 = reached.time;
+
+    // soft-reboot 在 Windows 上创建新进程后退出旧进程, 采样器需要切换到新 pid.
+    if (process.platform === "win32") {
+      const newPid = await readInitPid(bins.ctl, machine, dir, 5000);
+      if (newPid !== null) {
+        currentInitPid = newPid;
+      } else {
+        console.log(
+          "    warning: whoami 未取得新 pid, 本场景内存采样可能为空",
+        );
+      }
+    }
   }
-  const startResults = await Promise.all(starts);
-  const startFailures = startResults.filter((r) => r.code !== 0);
 
   let t1 = null;
   let markersMissing = false;
@@ -215,21 +330,17 @@ async function runScenario(scenario, index, bins, opts = {}) {
   {
     const deadline = Date.now() + 120000;
     while (Date.now() < deadline) {
-      if (init.child.exitCode !== null || init.child.signalCode !== null) {
-        initCode = init.child.exitCode;
+      if (init.closed()) {
+        initCode = init.closeCode();
         break;
       }
       await sleep(50);
     }
-    if (
-      initCode === null &&
-      init.child.exitCode === null &&
-      init.child.signalCode === null
-    ) {
+    if (!init.closed()) {
       init.child.kill("SIGKILL");
       initCode = "timeout-killed";
     } else if (initCode === null) {
-      initCode = init.child.exitCode;
+      initCode = init.closeCode();
     }
   }
 
@@ -237,16 +348,34 @@ async function runScenario(scenario, index, bins, opts = {}) {
   const initStderr = init.stderr();
   const dropWarnings = countDrops(initStderr);
 
-  const db = await readDbStats(dbPath, { bytes: true });
-  let dbBytes = null;
-  if (fs.existsSync(dbPath)) {
-    dbBytes = fs.statSync(dbPath).size;
+  const store = opts.store || "db";
+  const stats = store === "file"
+    ? await readFileStats(logDir, { bytes: true })
+    : store === "null"
+    ? readNullStats(initStderr)
+    : await readDbStats(dbPath, { bytes: true });
+
+  let storeBytes = null;
+  if (store === "file") {
+    if (fs.existsSync(logDir)) {
+      storeBytes = 0;
+      for (const name of fs.readdirSync(logDir)) {
+        storeBytes += fs.statSync(path.join(logDir, name)).size;
+      }
+    }
+  } else if (store === "null") {
+    storeBytes =
+      stats.receivedBytes === null || stats.receivedBytes === undefined
+        ? null
+        : stats.receivedBytes;
+  } else if (fs.existsSync(dbPath)) {
+    storeBytes = fs.statSync(dbPath).size;
   }
 
   const producedN = produced.lines;
-  const storedN = db.stored === null ? 0 : db.stored;
+  const storedN = stats.stored === null ? 0 : stats.stored;
   const producedBytes = produced.bytes;
-  const storedBytes = db.storedBytes === null ? null : db.storedBytes;
+  const storedBytes = stats.storedBytes === null ? null : stats.storedBytes;
 
   let dropped;
   let dropPct;
@@ -298,16 +427,18 @@ async function runScenario(scenario, index, bins, opts = {}) {
     rssMax: rss ? rss.max : null,
     rssAvg: rss ? rss.avg : null,
     rssSamples: rss ? rss.count : 0,
-    dbTotalRows: db.totalRows,
-    dbBytes,
+    dbTotalRows: stats.totalRows,
+    dbBytes: storeBytes,
     dropWarnings,
-    startFailures: startFailures.length,
+    startFailures,
+    softRebootCode,
     markersMissing,
     exitCode: exitRes.code,
     initCode,
     initStdout: init.stdout(),
     initStderr,
-    dbError: db.error,
+    dbError: stats.error,
+    store,
   };
 }
 
@@ -315,9 +446,21 @@ function isLossless(r) {
   return (
     !r.error &&
     r.startFailures === 0 &&
+    (r.softRebootCode === null || r.softRebootCode === 0) &&
     !r.markersMissing &&
     r.dropped === 0
   );
+}
+
+// 根据存储后端返回结果输出使用的行数 / 大小标签.
+function storeLabels(r) {
+  if (r.store === "file") {
+    return { rows: "log rows", size: "log size" };
+  }
+  if (r.store === "null") {
+    return { rows: "recv rows", size: "recv bytes" };
+  }
+  return { rows: "db rows", size: "db size" };
 }
 
 // 打印限速搜索中的一次尝试详情. targetBytesPerSec 为 null 表示全速摸底,
@@ -354,8 +497,8 @@ function printRateAttempt(tag, targetBytesPerSec, r) {
       }  avg ${fmtBytes(r.rssAvg)}  samples ${r.rssSamples}`,
     );
   }
-  console.log(`    db rows     : ${fmt(r.dbTotalRows)}`);
-  console.log(`    db size     : ${fmtBytes(r.dbBytes)}`);
+  console.log(`    ${storeLabels(r).rows.padEnd(11)}: ${fmt(r.dbTotalRows)}`);
+  console.log(`    ${storeLabels(r).size.padEnd(11)}: ${fmtBytes(r.dbBytes)}`);
 }
 
 // 限速搜索: 二分查找 0% 丢失的最高日志输出速率 (字节/秒).
@@ -383,6 +526,7 @@ async function runRateSearch(bins, opts) {
     sampleMemory: true,
     sampleMs: opts.sampleMs,
     noIndex: opts.noIndex,
+    store: opts.store,
   });
   if (fullRes.error) {
     printRateAttempt("full", null, fullRes);
@@ -411,6 +555,7 @@ async function runRateSearch(bins, opts) {
       sampleMemory: true,
       sampleMs: opts.sampleMs,
       noIndex: opts.noIndex,
+      store: opts.store,
     });
     runs++;
     if (r.error) {
@@ -444,6 +589,7 @@ async function runRateSearch(bins, opts) {
       sampleMemory: true,
       sampleMs: opts.sampleMs,
       noIndex: opts.noIndex,
+      store: opts.store,
     });
     runs++;
     printRateAttempt("verify", best, verifyRes);
@@ -505,16 +651,23 @@ function printRow(r) {
       fmtBytes(r.rssMax)
     }  avg ${fmtBytes(r.rssAvg)}  samples ${r.rssSamples}`,
   );
-  console.log(`db total rows : ${fmt(r.dbTotalRows)}`);
-  console.log(`db size       : ${fmtBytes(r.dbBytes)}`);
+  console.log(
+    `${storeLabels(r).rows.padEnd(14)}: ${fmt(r.dbTotalRows)}`,
+  );
+  console.log(
+    `${storeLabels(r).size.padEnd(14)}: ${fmtBytes(r.dbBytes)}`,
+  );
   console.log(`elapsed ms    : ${fmt(r.elapsedMs)}`);
   console.log(`drop warnings : ${r.dropWarnings}`);
   console.log(`start failures: ${r.startFailures}`);
+  if (r.softRebootCode !== null && r.softRebootCode !== undefined) {
+    console.log(`soft-reboot   : ${r.softRebootCode}`);
+  }
   console.log(`markers miss  : ${r.markersMissing}`);
   console.log(`ctl exit code : ${r.exitCode}`);
   console.log(`init exit code: ${r.initCode}`);
   if (r.dbError) {
-    console.log(`db error      : ${r.dbError}`);
+    console.log(`store error   : ${r.dbError}`);
   }
 }
 
@@ -567,7 +720,7 @@ function printSummary(results) {
       "lines/s".padStart(10),
       "MB/s".padStart(10),
       "rssMax".padStart(10),
-      "db".padStart(8),
+      "store".padStart(8),
     ].join(" "),
   );
   for (const r of results) {
@@ -636,6 +789,7 @@ async function main() {
         sampleMemory: true,
         sampleMs: opts.sampleMs,
         noIndex: opts.noIndex,
+        store: opts.store,
       });
       results.push(r);
       printRow(r);

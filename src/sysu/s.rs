@@ -246,7 +246,7 @@ pub enum TargetSta {
     Active,
 }
 
-/// unit 子状态 (按 unit 类型区分).
+/// unit sub 状态 (按 unit 类型区分).
 ///
 /// 用于包装 [`ServiceSta`] 与 [`TimerSta`] 等.
 ///

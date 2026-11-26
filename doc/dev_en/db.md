@@ -1,11 +1,16 @@
 # Database (db module)
 
-pm-sysd-init uses a SQLite database to store persistent state (unit enable /
-mask) and logs. The database format is an internal API, not a stable external
-API. File location and configuration are in the user guide.
+pm-sysd-init uses two SQLite databases to store persistent state:
+
+- Main database (default `pm_sysd_w_v1.db`): stores unit enable / mask state.
+- Log database (default `pm_sysd_w_v1.log.db`): stores log data.
+
+The database format is an internal API, not a stable external API. File location
+and configuration are in the user guide.
 
 Log writes are handled cooperatively by the log batch thread and the log writer
-thread; see [log.md](log.md) and the `db` module code comments.
+thread; see [log.md](log.md) and the `db` module code comments. Log queries are
+performed by `pm-sysd-log`, which opens the log database directly (read-only).
 
 ## Schema Version and Upgrade
 

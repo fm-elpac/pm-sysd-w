@@ -80,6 +80,16 @@ sqlite-vacuum
 - Unit names without a suffix get `.service` appended automatically (for example
   `status test` equals `status test.service`).
 
+- A single service runs only one modifying command at a time. Duplicate or
+  lower-priority commands immediately return an error, and a higher-priority
+  command interrupts the current one. Priority from low to high is `start` /
+  `reload` < `restart` < `stop` < `kill`.
+
+- Here `kill` means "force stop": it skips `ExecStop`, terminates the process
+  and makes the unit inactive. This differs from `systemctl kill` (which only
+  sends a signal and leaves the unit state unchanged), and `--signal` /
+  `--kill-whom` are not supported.
+
 - The output format of `list-units` / `status` / `list-timers` mimics
   `systemctl` as much as possible; fields not relevant to this project are
   omitted.

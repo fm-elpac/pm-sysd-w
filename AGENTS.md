@@ -29,6 +29,8 @@ cargo build --release --features cli_log
 
 - 源码注释与文档注释一律使用中文. 标识符与配置关键字使用英文.
 
+- 输出文本的国际化 (i18n) 约定见 `doc/dev/i18n.md`.
+
 - 模块分工: `cli` (命令行程序), `cli::ctl` (pm-sysd-ctl 程序), `cli::init`
   (pm-sysd-init 程序), `cli::log` (pm-sysd-log 程序), `conf` (调用 pm-tc
   读取配置文件), `db` (sqlite 数据库抽象/封装), `jsonl` (init/ctl 通信协议),
