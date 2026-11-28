@@ -5,10 +5,19 @@ use std::{collections::BTreeMap, time::Duration};
 use pm_tc::task::CheckEnv;
 
 use crate::conf::{
-    Conf, ConfError, RestartPolicy, SYSD_LOG_CLEAN_M_DEFAULT, SYSD_LOG_CLEAN_SIZE_S_DEFAULT,
-    SYSD_LOG_FILE_BYTE_DEFAULT, SYSD_LOG_RATE_LIMIT_BURST_N_DEFAULT,
-    SYSD_LOG_RATE_LIMIT_INTERVAL_S_DEFAULT, SYSD_LOG_RETENTION_M_DEFAULT,
-    SYSD_LOG_TOTAL_BYTE_DEFAULT, SYSD_LOG_TOTAL_BYTE_MIN, ServiceType, UnitType, limit::SysdLimit,
+    Conf, ConfError, DEFAULT_SERVICE_REMAIN_AFTER_EXIT, DEFAULT_SERVICE_RESTART,
+    DEFAULT_SERVICE_RESTART_SEC, DEFAULT_SERVICE_TIMEOUT_START_SEC,
+    DEFAULT_SERVICE_TIMEOUT_STOP_SEC, DEFAULT_SERVICE_TYPE, DEFAULT_SYSD_DB, DEFAULT_SYSD_DB_LOG,
+    DEFAULT_SYSD_DB_LOG_NO_INDEX, DEFAULT_SYSD_LOG_CLEAN_M, DEFAULT_SYSD_LOG_CLEAN_SIZE_S,
+    DEFAULT_SYSD_LOG_FILE_BYTE, DEFAULT_SYSD_LOG_RATE_LIMIT_BURST_N,
+    DEFAULT_SYSD_LOG_RATE_LIMIT_INTERVAL_S, DEFAULT_SYSD_LOG_RETENTION_M,
+    DEFAULT_SYSD_LOG_RO_QUERY_TIMEOUT_MS, DEFAULT_SYSD_LOG_TOTAL_BYTE, DEFAULT_SYSD_TIMEOUT_STOP_S,
+    DEFAULT_UNIT_DESCRIPTION, DEFAULT_UNIT_START_LIMIT_BURST,
+    DEFAULT_UNIT_START_LIMIT_INTERVAL_SEC, DEFAULT_WIN_CREATE_NO_WINDOW, RestartPolicy, SYSD_DB,
+    SYSD_DB_LOG, SYSD_DB_LOG_NO_INDEX, SYSD_LOG_CLEAN_M, SYSD_LOG_CLEAN_SIZE_S, SYSD_LOG_FILE_BYTE,
+    SYSD_LOG_FILE_DIR, SYSD_LOG_RATE_LIMIT_BURST_N, SYSD_LOG_RATE_LIMIT_INTERVAL_S,
+    SYSD_LOG_RETENTION_M, SYSD_LOG_RO_QUERY_TIMEOUT_MS, SYSD_LOG_TOTAL_BYTE,
+    SYSD_LOG_TOTAL_BYTE_MIN, SYSD_TIMEOUT_STOP_S, ServiceType, UnitType, limit::SysdLimit,
 };
 use crate::test::TempDir;
 
@@ -36,181 +45,76 @@ fn basic_conf() -> &'static str {
 "#
 }
 
-/// 带 `[env] SYSD_DB` 的 配置.
+/// 带指定 `[env]` 配置的最小合法配置.
+fn conf_with_env(entries: &[(&str, &str)]) -> String {
+    let env = entries
+        .iter()
+        .map(|(key, value)| format!("{key} = \"{value}\""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        r#"pm_tc = 1
+
+[env]
+{env}
+
+[[t.sysd]]
+"env:Unit" = "a.service"
+"env:Service.ExecStart" = "bin"
+"#
+    )
+}
+
 fn conf_with_db(db: &str) -> String {
-    format!(
-        r#"pm_tc = 1
-
-[env]
-SYSD_DB = "{}"
-
-[[t.sysd]]
-"env:Unit" = "a.service"
-"env:Service.ExecStart" = "bin"
-"#,
-        db
-    )
+    conf_with_env(&[(SYSD_DB, db)])
 }
 
-/// 带 `[env] SYSD_DB_LOG_NO_INDEX` 的 配置.
 fn conf_with_db_log_no_index(value: &str) -> String {
-    format!(
-        r#"pm_tc = 1
-
-[env]
-SYSD_DB_LOG_NO_INDEX = "{}"
-
-[[t.sysd]]
-"env:Unit" = "a.service"
-"env:Service.ExecStart" = "bin"
-"#,
-        value
-    )
+    conf_with_env(&[(SYSD_DB_LOG_NO_INDEX, value)])
 }
 
-/// 带 `[env] SYSD_DB` 与 `[env] SYSD_DB_LOG` 的 配置.
 fn conf_with_db_and_log(db: &str, log: &str) -> String {
-    format!(
-        r#"pm_tc = 1
-
-[env]
-SYSD_DB = "{}"
-SYSD_DB_LOG = "{}"
-
-[[t.sysd]]
-"env:Unit" = "a.service"
-"env:Service.ExecStart" = "bin"
-"#,
-        db, log
-    )
+    conf_with_env(&[(SYSD_DB, db), (SYSD_DB_LOG, log)])
 }
 
-/// 带 `[env] SYSD_LOG_FILE_DIR` 的 配置.
 fn conf_with_log_file_dir(dir: &str) -> String {
-    format!(
-        r#"pm_tc = 1
-
-[env]
-SYSD_LOG_FILE_DIR = "{}"
-
-[[t.sysd]]
-"env:Unit" = "a.service"
-"env:Service.ExecStart" = "bin"
-"#,
-        dir
-    )
+    conf_with_env(&[(SYSD_LOG_FILE_DIR, dir)])
 }
 
-/// 带 `[env] SYSD_LOG_FILE_BYTE` 的 配置.
 fn conf_with_log_file_byte(value: &str) -> String {
-    format!(
-        r#"pm_tc = 1
-
-[env]
-SYSD_LOG_FILE_BYTE = "{}"
-
-[[t.sysd]]
-"env:Unit" = "a.service"
-"env:Service.ExecStart" = "bin"
-"#,
-        value
-    )
+    conf_with_env(&[(SYSD_LOG_FILE_BYTE, value)])
 }
 
-/// 带 `[env] SYSD_LOG_TOTAL_BYTE` 的 配置.
 fn conf_with_log_total_byte(value: &str) -> String {
-    format!(
-        r#"pm_tc = 1
-
-[env]
-SYSD_LOG_TOTAL_BYTE = "{}"
-
-[[t.sysd]]
-"env:Unit" = "a.service"
-"env:Service.ExecStart" = "bin"
-"#,
-        value
-    )
+    conf_with_env(&[(SYSD_LOG_TOTAL_BYTE, value)])
 }
 
-/// 带 `[env] SYSD_LOG_CLEAN_M` 的 配置.
 fn conf_with_log_clean_interval(value: &str) -> String {
-    format!(
-        r#"pm_tc = 1
-
-[env]
-SYSD_LOG_CLEAN_M = "{}"
-
-[[t.sysd]]
-"env:Unit" = "a.service"
-"env:Service.ExecStart" = "bin"
-"#,
-        value
-    )
+    conf_with_env(&[(SYSD_LOG_CLEAN_M, value)])
 }
 
-/// 带 `[env] SYSD_LOG_CLEAN_SIZE_S` 的 配置.
 fn conf_with_log_clean_size(value: &str) -> String {
-    format!(
-        r#"pm_tc = 1
-
-[env]
-SYSD_LOG_CLEAN_SIZE_S = "{}"
-
-[[t.sysd]]
-"env:Unit" = "a.service"
-"env:Service.ExecStart" = "bin"
-"#,
-        value
-    )
+    conf_with_env(&[(SYSD_LOG_CLEAN_SIZE_S, value)])
 }
 
-/// 带 `[env] SYSD_LOG_RETENTION_M` 的 配置.
 fn conf_with_log_retention(value: &str) -> String {
-    format!(
-        r#"pm_tc = 1
-
-[env]
-SYSD_LOG_RETENTION_M = "{}"
-
-[[t.sysd]]
-"env:Unit" = "a.service"
-"env:Service.ExecStart" = "bin"
-"#,
-        value
-    )
+    conf_with_env(&[(SYSD_LOG_RETENTION_M, value)])
 }
 
-/// 带 `[env] SYSD_LOG_RATE_LIMIT_INTERVAL_S` 的 配置.
 fn conf_with_log_rate_limit_interval(value: &str) -> String {
-    format!(
-        r#"pm_tc = 1
-
-[env]
-SYSD_LOG_RATE_LIMIT_INTERVAL_S = "{}"
-
-[[t.sysd]]
-"env:Unit" = "a.service"
-"env:Service.ExecStart" = "bin"
-"#,
-        value
-    )
+    conf_with_env(&[(SYSD_LOG_RATE_LIMIT_INTERVAL_S, value)])
 }
 
-/// 带 `[env] SYSD_LOG_RATE_LIMIT_BURST_N` 的 配置.
 fn conf_with_log_rate_limit_burst(value: &str) -> String {
-    format!(
-        r#"pm_tc = 1
+    conf_with_env(&[(SYSD_LOG_RATE_LIMIT_BURST_N, value)])
+}
 
-[env]
-SYSD_LOG_RATE_LIMIT_BURST_N = "{}"
+fn conf_with_timeout_stop(value: &str) -> String {
+    conf_with_env(&[(SYSD_TIMEOUT_STOP_S, value)])
+}
 
-[[t.sysd]]
-"env:Unit" = "a.service"
-"env:Service.ExecStart" = "bin"
-"#,
-        value
-    )
+fn conf_with_log_ro_query_timeout(value: &str) -> String {
+    conf_with_env(&[(SYSD_LOG_RO_QUERY_TIMEOUT_MS, value)])
 }
 
 #[test]
@@ -255,42 +159,59 @@ fn defaults() {
 
     let conf = load_conf(&path).unwrap();
     let u = &conf.units[0];
-    assert_eq!(u.description, "");
-    assert_eq!(u.service.service_type, ServiceType::Simple);
-    assert_eq!(u.service.restart, RestartPolicy::No);
-    assert_eq!(u.service.restart_sec, 1);
-    assert_eq!(u.start_limit_interval_sec, 10);
-    assert_eq!(u.start_limit_burst, 5);
+    assert_eq!(u.description, DEFAULT_UNIT_DESCRIPTION);
+    assert_eq!(u.service.service_type, DEFAULT_SERVICE_TYPE);
+    assert_eq!(u.service.restart, DEFAULT_SERVICE_RESTART);
+    assert_eq!(u.service.restart_sec, DEFAULT_SERVICE_RESTART_SEC);
+    assert_eq!(
+        u.start_limit_interval_sec,
+        DEFAULT_UNIT_START_LIMIT_INTERVAL_SEC
+    );
+    assert_eq!(u.start_limit_burst, DEFAULT_UNIT_START_LIMIT_BURST);
     assert_eq!(
         u.log_rate_limit_interval_sec,
-        SYSD_LOG_RATE_LIMIT_INTERVAL_S_DEFAULT
+        DEFAULT_SYSD_LOG_RATE_LIMIT_INTERVAL_S
     );
-    assert_eq!(u.log_rate_limit_burst, SYSD_LOG_RATE_LIMIT_BURST_N_DEFAULT);
-    assert_eq!(u.service.timeout_start_sec, 90);
-    assert_eq!(u.service.timeout_stop_sec, 90);
+    assert_eq!(u.log_rate_limit_burst, DEFAULT_SYSD_LOG_RATE_LIMIT_BURST_N);
+    assert_eq!(
+        u.service.timeout_start_sec,
+        DEFAULT_SERVICE_TIMEOUT_START_SEC
+    );
+    assert_eq!(u.service.timeout_stop_sec, DEFAULT_SERVICE_TIMEOUT_STOP_SEC);
     assert!(u.service.working_directory.is_none());
     assert!(u.service.environment.is_empty());
-    assert!(!u.service.remain_after_exit);
+    assert_eq!(
+        u.service.remain_after_exit,
+        DEFAULT_SERVICE_REMAIN_AFTER_EXIT
+    );
     assert!(u.service.exec_stop.is_empty());
     assert!(u.service.exec_reload.is_empty());
     assert!(u.install.wanted_by.is_empty());
-    assert!(!u.win.create_no_window);
-    assert!(conf.db_path.ends_with("pm_sysd_w_v1.db"));
-    assert!(conf.db_log_path.ends_with("pm_sysd_w_v1.log.db"));
-    assert!(!conf.db_log_no_index);
+    assert_eq!(u.win.create_no_window, DEFAULT_WIN_CREATE_NO_WINDOW);
+    assert!(conf.db_path.ends_with(DEFAULT_SYSD_DB));
+    assert!(conf.db_log_path.ends_with(DEFAULT_SYSD_DB_LOG));
+    assert_eq!(conf.db_log_no_index, DEFAULT_SYSD_DB_LOG_NO_INDEX);
     assert!(conf.log_file_dir.is_none());
-    assert_eq!(conf.log_file_byte, SYSD_LOG_FILE_BYTE_DEFAULT);
-    assert_eq!(conf.log_total_byte, SYSD_LOG_TOTAL_BYTE_DEFAULT);
-    assert_eq!(conf.log_clean_interval, SYSD_LOG_CLEAN_M_DEFAULT);
-    assert_eq!(conf.log_clean_size_interval, SYSD_LOG_CLEAN_SIZE_S_DEFAULT);
-    assert_eq!(conf.log_retention, SYSD_LOG_RETENTION_M_DEFAULT);
+    assert_eq!(conf.log_file_byte, DEFAULT_SYSD_LOG_FILE_BYTE);
+    assert_eq!(conf.log_total_byte, DEFAULT_SYSD_LOG_TOTAL_BYTE);
+    assert_eq!(conf.log_clean_interval, DEFAULT_SYSD_LOG_CLEAN_M);
+    assert_eq!(conf.log_clean_size_interval, DEFAULT_SYSD_LOG_CLEAN_SIZE_S);
+    assert_eq!(conf.log_retention, DEFAULT_SYSD_LOG_RETENTION_M);
     assert_eq!(
         conf.log_rate_limit_interval_sec,
-        SYSD_LOG_RATE_LIMIT_INTERVAL_S_DEFAULT
+        DEFAULT_SYSD_LOG_RATE_LIMIT_INTERVAL_S
     );
     assert_eq!(
         conf.log_rate_limit_burst,
-        SYSD_LOG_RATE_LIMIT_BURST_N_DEFAULT
+        DEFAULT_SYSD_LOG_RATE_LIMIT_BURST_N
+    );
+    assert_eq!(
+        conf.timeout_stop,
+        Duration::from_secs(DEFAULT_SYSD_TIMEOUT_STOP_S.into())
+    );
+    assert_eq!(
+        conf.log_ro_query_timeout,
+        Duration::from_millis(DEFAULT_SYSD_LOG_RO_QUERY_TIMEOUT_MS)
     );
 }
 
@@ -347,22 +268,30 @@ fn empty_conf() {
 
     let conf = load_conf(&path).unwrap();
     assert!(conf.units.is_empty());
-    assert!(conf.db_path.ends_with("pm_sysd_w_v1.db"));
-    assert!(conf.db_log_path.ends_with("pm_sysd_w_v1.log.db"));
-    assert!(!conf.db_log_no_index);
+    assert!(conf.db_path.ends_with(DEFAULT_SYSD_DB));
+    assert!(conf.db_log_path.ends_with(DEFAULT_SYSD_DB_LOG));
+    assert_eq!(conf.db_log_no_index, DEFAULT_SYSD_DB_LOG_NO_INDEX);
     assert!(conf.log_file_dir.is_none());
-    assert_eq!(conf.log_file_byte, SYSD_LOG_FILE_BYTE_DEFAULT);
-    assert_eq!(conf.log_total_byte, SYSD_LOG_TOTAL_BYTE_DEFAULT);
-    assert_eq!(conf.log_clean_interval, SYSD_LOG_CLEAN_M_DEFAULT);
-    assert_eq!(conf.log_clean_size_interval, SYSD_LOG_CLEAN_SIZE_S_DEFAULT);
-    assert_eq!(conf.log_retention, SYSD_LOG_RETENTION_M_DEFAULT);
+    assert_eq!(conf.log_file_byte, DEFAULT_SYSD_LOG_FILE_BYTE);
+    assert_eq!(conf.log_total_byte, DEFAULT_SYSD_LOG_TOTAL_BYTE);
+    assert_eq!(conf.log_clean_interval, DEFAULT_SYSD_LOG_CLEAN_M);
+    assert_eq!(conf.log_clean_size_interval, DEFAULT_SYSD_LOG_CLEAN_SIZE_S);
+    assert_eq!(conf.log_retention, DEFAULT_SYSD_LOG_RETENTION_M);
     assert_eq!(
         conf.log_rate_limit_interval_sec,
-        SYSD_LOG_RATE_LIMIT_INTERVAL_S_DEFAULT
+        DEFAULT_SYSD_LOG_RATE_LIMIT_INTERVAL_S
     );
     assert_eq!(
         conf.log_rate_limit_burst,
-        SYSD_LOG_RATE_LIMIT_BURST_N_DEFAULT
+        DEFAULT_SYSD_LOG_RATE_LIMIT_BURST_N
+    );
+    assert_eq!(
+        conf.timeout_stop,
+        Duration::from_secs(DEFAULT_SYSD_TIMEOUT_STOP_S.into())
+    );
+    assert_eq!(
+        conf.log_ro_query_timeout,
+        Duration::from_millis(DEFAULT_SYSD_LOG_RO_QUERY_TIMEOUT_MS)
     );
 }
 
@@ -432,13 +361,13 @@ pm_tc = 1
 fn db_path_resolution() {
     let dir = TempDir::new("conf");
 
-    // 默认: 相对主配置目录 的 pm_sysd_w_v1.db.
+    // 默认: 相对主配置目录 的 DEFAULT_SYSD_DB.
     let default = write_conf(&dir, basic_conf());
     assert!(
         load_conf(&default)
             .unwrap()
             .db_path
-            .ends_with("pm_sysd_w_v1.db")
+            .ends_with(DEFAULT_SYSD_DB)
     );
 
     // 相对路径: 相对主配置目录.
@@ -460,13 +389,13 @@ fn db_path_resolution() {
 fn db_log_path_resolution() {
     let dir = TempDir::new("conf");
 
-    // 默认: 相对主配置目录 的 pm_sysd_w_v1.log.db.
+    // 默认: 相对主配置目录 的 DEFAULT_SYSD_DB_LOG.
     let default = write_conf(&dir, basic_conf());
     assert!(
         load_conf(&default)
             .unwrap()
             .db_log_path
-            .ends_with("pm_sysd_w_v1.log.db")
+            .ends_with(DEFAULT_SYSD_DB_LOG)
     );
 
     // 相对路径: 相对主配置目录.
@@ -555,7 +484,7 @@ fn log_file_byte_default_and_value() {
     let default = write_conf(&dir, basic_conf());
     assert_eq!(
         load_conf(&default).unwrap().log_file_byte,
-        SYSD_LOG_FILE_BYTE_DEFAULT
+        DEFAULT_SYSD_LOG_FILE_BYTE
     );
 
     // 自定义合法值.
@@ -597,7 +526,7 @@ fn log_total_byte_default_and_value() {
     let default = write_conf(&dir, basic_conf());
     assert_eq!(
         load_conf(&default).unwrap().log_total_byte,
-        SYSD_LOG_TOTAL_BYTE_DEFAULT
+        DEFAULT_SYSD_LOG_TOTAL_BYTE
     );
 
     // 自定义合法值 (下限).
@@ -638,7 +567,7 @@ fn log_clean_interval_default_and_value() {
     let default = write_conf(&dir, basic_conf());
     assert_eq!(
         load_conf(&default).unwrap().log_clean_interval,
-        SYSD_LOG_CLEAN_M_DEFAULT
+        DEFAULT_SYSD_LOG_CLEAN_M
     );
 
     // 自定义合法值 (分钟).
@@ -665,7 +594,7 @@ fn log_clean_size_default_and_value() {
     let default = write_conf(&dir, basic_conf());
     assert_eq!(
         load_conf(&default).unwrap().log_clean_size_interval,
-        SYSD_LOG_CLEAN_SIZE_S_DEFAULT
+        DEFAULT_SYSD_LOG_CLEAN_SIZE_S
     );
 
     // 自定义合法值 (秒).
@@ -692,7 +621,7 @@ fn log_retention_default_and_value() {
     let default = write_conf(&dir, basic_conf());
     assert_eq!(
         load_conf(&default).unwrap().log_retention,
-        SYSD_LOG_RETENTION_M_DEFAULT
+        DEFAULT_SYSD_LOG_RETENTION_M
     );
 
     // 自定义合法值 (分钟).
@@ -720,9 +649,9 @@ fn log_rate_limit_default_and_value() {
     let c = load_conf(&default).unwrap();
     assert_eq!(
         c.log_rate_limit_interval_sec,
-        SYSD_LOG_RATE_LIMIT_INTERVAL_S_DEFAULT
+        DEFAULT_SYSD_LOG_RATE_LIMIT_INTERVAL_S
     );
-    assert_eq!(c.log_rate_limit_burst, SYSD_LOG_RATE_LIMIT_BURST_N_DEFAULT);
+    assert_eq!(c.log_rate_limit_burst, DEFAULT_SYSD_LOG_RATE_LIMIT_BURST_N);
 
     // 自定义合法值.
     let i = write_conf(&dir, &conf_with_log_rate_limit_interval("60"));
@@ -742,6 +671,60 @@ fn log_rate_limit_invalid() {
     let b = write_conf(&dir, &conf_with_log_rate_limit_burst("-1"));
     let e = load_conf(&b).unwrap_err();
     assert!(e.to_string().contains("SYSD_LOG_RATE_LIMIT_BURST_N"));
+}
+
+#[test]
+fn timeout_stop_default_and_value() {
+    let dir = TempDir::new("conf");
+
+    // 缺省为 300 秒.
+    let default = write_conf(&dir, basic_conf());
+    assert_eq!(
+        load_conf(&default).unwrap().timeout_stop,
+        Duration::from_secs(300)
+    );
+
+    // 自定义合法值 (秒).
+    let custom = write_conf(&dir, &conf_with_timeout_stop("60"));
+    assert_eq!(
+        load_conf(&custom).unwrap().timeout_stop,
+        Duration::from_secs(60)
+    );
+}
+
+#[test]
+fn timeout_stop_invalid() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(&dir, &conf_with_timeout_stop("-1"));
+    let e = load_conf(&path).unwrap_err();
+    assert!(e.to_string().contains("SYSD_TIMEOUT_STOP_S"));
+}
+
+#[test]
+fn log_ro_query_timeout_default_and_value() {
+    let dir = TempDir::new("conf");
+
+    // 缺省为 10000 毫秒 (10 秒).
+    let default = write_conf(&dir, basic_conf());
+    assert_eq!(
+        load_conf(&default).unwrap().log_ro_query_timeout,
+        Duration::from_millis(10000)
+    );
+
+    // 自定义合法值 (毫秒).
+    let custom = write_conf(&dir, &conf_with_log_ro_query_timeout("2500"));
+    assert_eq!(
+        load_conf(&custom).unwrap().log_ro_query_timeout,
+        Duration::from_millis(2500)
+    );
+}
+
+#[test]
+fn log_ro_query_timeout_invalid() {
+    let dir = TempDir::new("conf");
+    let path = write_conf(&dir, &conf_with_log_ro_query_timeout("abc"));
+    let e = load_conf(&path).unwrap_err();
+    assert!(e.to_string().contains("SYSD_LOG_RO_QUERY_TIMEOUT_MS"));
 }
 
 #[test]
@@ -847,7 +830,7 @@ fn unit_log_rate_limit_no_multi_line() {
     );
     assert_eq!(
         c.units[0].log_rate_limit_interval_sec,
-        SYSD_LOG_RATE_LIMIT_INTERVAL_S_DEFAULT
+        DEFAULT_SYSD_LOG_RATE_LIMIT_INTERVAL_S
     );
 }
 

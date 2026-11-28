@@ -10,7 +10,7 @@ use crate::{
         SdReqUnitList, SdReqUnitOp, SdReqUnitOpRO, SdReqUnitdRO, SdReqWhoami, SdRes, SdResErr,
         SdResWhoami, SdResWhoamiInit,
     },
-    logd::{LogD, LogdConf},
+    logd::{LogD, LogdConf, LogdConf0},
     pa::Instance,
     sysd::{
         Server, Shutdown, SysdError, UnitD,
@@ -44,23 +44,17 @@ async fn load_components(text: &str) -> (LogD, UnitD, DbClient, SdResWhoamiInit,
     let (load, db) = TestReloader.reload(None, &conf_path).await.unwrap();
 
     let limit = SysdLimit::default();
-    let logd_conf = LogdConf {
-        db_log_path: load.conf.db_log_path.clone(),
-        db_log_no_index: load.conf.db_log_no_index,
-        log_file_dir: load.conf.log_file_dir.clone(),
-        log_file_byte: load.conf.log_file_byte,
-        log_total_byte: load.conf.log_total_byte,
-        log_clean_interval: load.conf.log_clean_interval,
-        log_clean_size_interval: load.conf.log_clean_size_interval,
-        log_retention: load.conf.log_retention,
-    };
-    let logd = LogD::spawn(&limit, &logd_conf).unwrap();
+    let logd_conf0 = LogdConf0::from(&load.conf);
+    let logd_conf = LogdConf::from(&load.conf);
+    let logd = LogD::spawn(&limit, &logd_conf0, &logd_conf).unwrap();
+    let timeout_stop = load.conf.timeout_stop;
     let unitd = UnitD::spawn(
         db.clone(),
         logd.clone(),
         conf_path,
         load,
         Box::new(TestReloader),
+        timeout_stop,
         &limit,
     );
 
@@ -127,7 +121,7 @@ async fn send(route: &Route, cmd: SdReq) -> SdRes {
     let (tx, rx) = oneshot::channel();
     route.send(cmd, false, tx).await.unwrap();
     rx.await
-        .unwrap_or_else(|_| SdRes::Err(SdResErr::M("route stopped".to_string())))
+        .unwrap_or_else(|_| SdRes::err("route stopped".to_string()))
 }
 
 /// 通过 route 启动一个 service
@@ -357,6 +351,32 @@ async fn system_state_initializing_before_ready() {
         .unwrap();
     let resp = reply_rx.await.unwrap();
     assert!(matches!(resp, SdRes::SystemState(DaemonSta::Initializing)));
+}
+
+#[tokio::test]
+async fn signal_before_components_ready_exits_after_set() {
+    let (logd, unitd, db, whoami, _dir) = load_components(&unit_conf(&run_cmd(), "")).await;
+    let limit = SysdLimit::default();
+    let instance = Instance::Machine(format!("sysd_sig_{}", std::process::id()));
+    let (server, sender) = Server::new(instance, limit.clone());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<Result<Shutdown, SysdError>>();
+    tokio::spawn(async move {
+        let r = server.loop_accept().await;
+        if shutdown_tx.send(r).is_err() {
+            // 测试任务已结束, 无需处理
+        }
+    });
+
+    let route = Route::spawn(limit.channel_capacity_n, sender);
+    // 组件尚未设置时收到退出信号, 应暂存而不是丢弃
+    route.signal_exit().await.unwrap();
+    route.set_d(logd, unitd, db, whoami).await.unwrap();
+
+    let r = tokio::time::timeout(std::time::Duration::from_secs(5), shutdown_rx)
+        .await
+        .expect("shutdown timed out")
+        .expect("server stopped without reply");
+    assert!(matches!(r, Ok(Shutdown::Exit)));
 }
 
 #[tokio::test]

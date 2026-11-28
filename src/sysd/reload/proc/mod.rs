@@ -119,11 +119,11 @@ async fn run_reload_subprocess(
             warn_task.abort();
             if !status.success() {
                 return Err(SysdError::Failed(
-                    t!("sysd.reload_exited", status = status, err = err.trim()).to_string(),
+                    t!("sysd.err_reload_exited", status = status, err = err.trim()).to_string(),
                 ));
             }
             serde_json::from_str(&out)
-                .map_err(|e| SysdError::Failed(t!("sysd.reload_output", err = e).to_string()))
+                .map_err(|e| SysdError::Failed(t!("sysd.err_reload_output", err = e).to_string()))
         }
         Ok(Err(e)) => {
             warn_task.abort();
@@ -134,7 +134,7 @@ async fn run_reload_subprocess(
             if let Err(e) = proc.kill().await {
                 return Err(SysdError::Failed(
                     t!(
-                        "sysd.config_load_timeout_kill",
+                        "sysd.err_config_load_timeout_kill",
                         ms = hard_timeout.as_millis(),
                         err = e
                     )
@@ -142,7 +142,11 @@ async fn run_reload_subprocess(
                 ));
             }
             Err(SysdError::Failed(
-                t!("sysd.config_load_timeout", ms = hard_timeout.as_millis()).to_string(),
+                t!(
+                    "sysd.err_config_load_timeout",
+                    ms = hard_timeout.as_millis()
+                )
+                .to_string(),
             ))
         }
     }

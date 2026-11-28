@@ -54,12 +54,12 @@ pub fn parse_args(a: &[String]) -> Result<Args, CtlError> {
                     i += 1;
                     let v = a
                         .get(i)
-                        .ok_or_else(|| CtlError::Msg(t!("cli.m_needs_name").to_string()))?;
+                        .ok_or_else(|| CtlError::Msg(t!("cli.err_m_needs_name").to_string()))?;
                     set_instance(&mut instance, Instance::Machine(v.clone()))
                         .map_err(CtlError::Msg)?;
                 } else if arg.starts_with('-') {
                     return Err(CtlError::Msg(
-                        t!("cli.unknown_option", arg = arg).to_string(),
+                        t!("cli.err_unknown_option", arg = arg).to_string(),
                     ));
                 } else if command.is_none() {
                     command = Some(arg.clone());
@@ -72,7 +72,7 @@ pub fn parse_args(a: &[String]) -> Result<Args, CtlError> {
     }
 
     let command =
-        command.ok_or_else(|| CtlError::Msg(t!("cli.ctl.missing_command").to_string()))?;
+        command.ok_or_else(|| CtlError::Msg(t!("cli.ctl.err_missing_command").to_string()))?;
 
     Ok(Args {
         instance,
@@ -93,12 +93,14 @@ pub fn build_whoami(units: &[String]) -> Result<SdReq, CtlError> {
             Ok(p) => Some(p),
             Err(_) => {
                 return Err(CtlError::Msg(
-                    t!("cli.ctl.invalid_pid", pid = units[0]).to_string(),
+                    t!("cli.ctl.err_invalid_pid", pid = units[0]).to_string(),
                 ));
             }
         },
         _ => {
-            return Err(CtlError::Msg(t!("cli.ctl.whoami_pid_limit").to_string()));
+            return Err(CtlError::Msg(
+                t!("cli.ctl.err_whoami_pid_limit").to_string(),
+            ));
         }
     };
     Ok(SdReq::Whoami(SdReqWhoami { pid }))
@@ -112,7 +114,7 @@ pub fn build_command(command: &str, units: &[String], now: bool) -> Result<SdReq
     };
 
     if now && !matches!(command, "enable" | "disable" | "mask") {
-        return Err(CtlError::Msg(t!("cli.ctl.now_requires").to_string()));
+        return Err(CtlError::Msg(t!("cli.ctl.err_now_requires").to_string()));
     }
 
     // 读取恰好 1 个 unit 参数 (名称未写后缀时自动补 `.service`)
@@ -120,10 +122,15 @@ pub fn build_command(command: &str, units: &[String], now: bool) -> Result<SdReq
         match units.len() {
             1 => Ok(complete_unit(&units[0])),
             0 => Err(CtlError::Msg(
-                t!("cli.ctl.command_needs_unit", command = name).to_string(),
+                t!("cli.ctl.err_command_needs", command = name, kind = "unit").to_string(),
             )),
             _ => Err(CtlError::Msg(
-                t!("cli.ctl.command_takes_one_unit", command = name).to_string(),
+                t!(
+                    "cli.ctl.err_command_takes_one",
+                    command = name,
+                    kind = "unit"
+                )
+                .to_string(),
             )),
         }
     };
@@ -133,10 +140,15 @@ pub fn build_command(command: &str, units: &[String], now: bool) -> Result<SdReq
         match units.len() {
             1 => Ok(units[0].clone()),
             0 => Err(CtlError::Msg(
-                t!("cli.ctl.command_needs_target", command = name).to_string(),
+                t!("cli.ctl.err_command_needs", command = name, kind = "target").to_string(),
             )),
             _ => Err(CtlError::Msg(
-                t!("cli.ctl.command_takes_one_target", command = name).to_string(),
+                t!(
+                    "cli.ctl.err_command_takes_one",
+                    command = name,
+                    kind = "target"
+                )
+                .to_string(),
             )),
         }
     };
@@ -147,7 +159,7 @@ pub fn build_command(command: &str, units: &[String], now: bool) -> Result<SdReq
             Ok(())
         } else {
             Err(CtlError::Msg(
-                t!("cli.ctl.command_no_args", command = name).to_string(),
+                t!("cli.ctl.err_command_no_args", command = name).to_string(),
             ))
         }
     };
@@ -221,7 +233,14 @@ pub fn build_command(command: &str, units: &[String], now: bool) -> Result<SdReq
                 0 => String::new(),
                 1 => complete_unit(&units[0]),
                 _ => {
-                    return Err(CtlError::Msg(t!("cli.ctl.reset_failed_limit").to_string()));
+                    return Err(CtlError::Msg(
+                        t!(
+                            "cli.ctl.err_command_takes_one",
+                            command = command,
+                            kind = "unit"
+                        )
+                        .to_string(),
+                    ));
                 }
             },
             op: Op::ResetFailed,
@@ -279,7 +298,7 @@ pub fn build_command(command: &str, units: &[String], now: bool) -> Result<SdReq
         "import-environment" => {
             no_args(command)?;
             return Err(CtlError::Msg(
-                t!("cli.ctl.import_environment_unimplemented").to_string(),
+                t!("cli.ctl.err_import_environment_unimplemented").to_string(),
             ));
         }
         "daemon-reload" => {
@@ -300,7 +319,7 @@ pub fn build_command(command: &str, units: &[String], now: bool) -> Result<SdReq
         }
         other => {
             return Err(CtlError::Msg(
-                t!("cli.ctl.unknown_command", command = other).to_string(),
+                t!("cli.ctl.err_unknown_command", command = other).to_string(),
             ));
         }
     })

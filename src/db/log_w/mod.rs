@@ -42,7 +42,7 @@ impl DbLogW {
         thread::Builder::new()
             .name("pm-sysd-w-log".to_string())
             .spawn(move || log_writer(db, batch, tx_w, rx, log_line_byte, warn_interval_min))
-            .map_err(|e| DbError::Msg(t!("db.spawn_log_writer", err = e).to_string()))?;
+            .map_err(|e| DbError::Msg(t!("logd.err_spawn_log_writer", err = e).to_string()))?;
 
         Ok(Self { tx })
     }
@@ -51,7 +51,7 @@ impl DbLogW {
     pub fn exit(&self) -> Result<(), DbError> {
         self.tx
             .send(vec![BatchOut::Exit])
-            .map_err(|_| DbError::Msg(t!("db.log_writer_stopped").to_string()))
+            .map_err(|_| DbError::Msg(t!("logd.err_log_writer_stopped").to_string()))
     }
 }
 
@@ -71,7 +71,7 @@ fn log_writer(
 
     // 启动后先请求第一批货
     if let Err(e) = batch.send(BatchIn::Get(tx.clone())) {
-        error!("{}", t!("db.log_writer_send_first_get", err = e));
+        error!("{}", t!("logd.err_log_writer_send_first_get", err = e));
         return;
     }
 
@@ -86,7 +86,7 @@ fn log_writer(
                         if m.msg.len() > log_line_byte {
                             warn_rate_limited(
                                 "log-over-long",
-                                &t!("db.log_writer_drop_overlong"),
+                                &t!("logd.log_writer_drop_overlong"),
                                 warn_interval_min,
                             );
                             continue;
@@ -96,7 +96,7 @@ fn log_writer(
 
                     if !valid.is_empty() {
                         if let Err(e) = log.append_batch(&valid) {
-                            error!("{}", t!("db.log_write", err = e));
+                            error!("{}", t!("logd.err_log_write", err = e));
                         }
                     }
                 }
@@ -108,11 +108,11 @@ fn log_writer(
                         Ok(r) => {
                             if let Some(n) = r.cleaned_count {
                                 if n > 0 {
-                                    info!("{}", t!("db.log_cleanup_deleted", count = n));
+                                    info!("{}", t!("logd.log_cleanup_deleted", count = n));
                                 }
                             }
                         }
-                        Err(e) => error!("{}", t!("db.log_cleanup_error", err = e)),
+                        Err(e) => error!("{}", t!("logd.err_cleanup_error", err = e)),
                     }
                     // 请求方可能已取消等待, 此时 receiver 已丢弃, 忽略发送失败
                     let _ = cmd.reply.send(result);
@@ -133,7 +133,7 @@ fn log_writer(
 
         // 处理完成, 请求下一批货
         if let Err(e) = batch.send(BatchIn::Get(tx.clone())) {
-            error!("{}", t!("db.log_writer_send_get", err = e));
+            error!("{}", t!("logd.err_log_writer_send_get", err = e));
             return;
         }
     }
@@ -152,10 +152,10 @@ impl LogW {
                 .prepare(
                     "INSERT INTO log (ts, level, unit, src, seq, msg) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )
-                .map_err(|e| DbError::Sqlite(t!("db.log_append_batch", err = e).to_string()))?;
+                .map_err(|e| DbError::Sqlite(t!("logd.err_db_op", op = "log_append_batch", err = e).to_string()))?;
             for m in logs {
                 stmt.execute(rusqlite::params![m.ts, m.level, m.unit, m.src, m.seq, m.msg])
-                    .map_err(|e| DbError::Sqlite(t!("db.log_append_batch", err = e).to_string()))?;
+                    .map_err(|e| DbError::Sqlite(t!("logd.err_db_op", op = "log_append_batch", err = e).to_string()))?;
             }
             Ok(())
         })
@@ -170,7 +170,11 @@ impl LogW {
             let before_byte = log_total_size(tx)?;
 
             tx.execute("DELETE FROM log WHERE ts < ?1", rusqlite::params![ts])
-                .map_err(|e| DbError::Sqlite(t!("db.log_delete_before", err = e).to_string()))?;
+                .map_err(|e| {
+                    DbError::Sqlite(
+                        t!("logd.err_db_op", op = "log_delete_before", err = e).to_string(),
+                    )
+                })?;
             delete_for_total(tx, total_byte)?;
 
             let after_count = log_count(tx)?;
@@ -200,7 +204,7 @@ const LOG_SIZE_EXPR: &str = "length(CAST(ts AS BLOB))
 /// 读取日志表当前条数
 fn log_count(tx: &rusqlite::Transaction) -> Result<i64, DbError> {
     tx.query_row("SELECT COUNT(*) FROM log", [], |row| row.get(0))
-        .map_err(|e| DbError::Sqlite(t!("db.log_page", err = e).to_string()))
+        .map_err(|e| DbError::Sqlite(t!("logd.err_db_op", op = "log_count", err = e).to_string()))
 }
 
 /// 读取日志数据总大小 (按 [`LOG_SIZE_EXPR`] 计算)
@@ -210,7 +214,7 @@ fn log_total_size(tx: &rusqlite::Transaction) -> Result<i64, DbError> {
         [],
         |row| row.get(0),
     )
-    .map_err(|e| DbError::Sqlite(t!("db.log_total_size", err = e).to_string()))
+    .map_err(|e| DbError::Sqlite(t!("logd.err_db_op", op = "log_total_size", err = e).to_string()))
 }
 
 /// 按总大小清理旧日志, 删除最旧的日志直到总大小不超过 `total_byte`.
@@ -237,7 +241,9 @@ fn delete_for_total(tx: &rusqlite::Transaction, total_byte: u64) -> Result<usize
     };
     // 使用 `<=` 一并删除最后一个时间戳上的所有日志, 避免同毫秒多条日志时清理后仍超限
     tx.execute("DELETE FROM log WHERE ts <= ?1", rusqlite::params![cutoff])
-        .map_err(|e| DbError::Sqlite(t!("db.log_delete_total", err = e).to_string()))
+        .map_err(|e| {
+            DbError::Sqlite(t!("logd.err_db_op", op = "log_delete_total", err = e).to_string())
+        })
 }
 
 /// 从最旧一侧扫描, 累积需要删除的大小, 返回最后需要删除的时间戳
@@ -247,27 +253,26 @@ fn cutoff_from_oldest(
     mut total: u64,
 ) -> Result<Option<String>, DbError> {
     let sql = format!("SELECT ts, {} FROM log ORDER BY ts, id", LOG_SIZE_EXPR);
-    let mut stmt = tx
-        .prepare(&sql)
-        .map_err(|e| DbError::Sqlite(t!("db.log_delete_total", err = e).to_string()))?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| DbError::Sqlite(t!("db.log_delete_total", err = e).to_string()))?;
+    let mut stmt = tx.prepare(&sql).map_err(|e| {
+        DbError::Sqlite(t!("logd.err_db_op", op = "log_delete_total", err = e).to_string())
+    })?;
+    let mut rows = stmt.query([]).map_err(|e| {
+        DbError::Sqlite(t!("logd.err_db_op", op = "log_delete_total", err = e).to_string())
+    })?;
 
     let mut cutoff = None;
-    while let Some(row) = rows
-        .next()
-        .map_err(|e| DbError::Sqlite(t!("db.log_delete_total", err = e).to_string()))?
-    {
+    while let Some(row) = rows.next().map_err(|e| {
+        DbError::Sqlite(t!("logd.err_db_op", op = "log_delete_total", err = e).to_string())
+    })? {
         if total <= total_byte {
             break;
         }
-        let ts: String = row
-            .get(0)
-            .map_err(|e| DbError::Sqlite(t!("db.log_delete_total", err = e).to_string()))?;
-        let size: i64 = row
-            .get(1)
-            .map_err(|e| DbError::Sqlite(t!("db.log_delete_total", err = e).to_string()))?;
+        let ts: String = row.get(0).map_err(|e| {
+            DbError::Sqlite(t!("logd.err_db_op", op = "log_delete_total", err = e).to_string())
+        })?;
+        let size: i64 = row.get(1).map_err(|e| {
+            DbError::Sqlite(t!("logd.err_db_op", op = "log_delete_total", err = e).to_string())
+        })?;
         cutoff = Some(ts);
         total = total.saturating_sub(size.max(0) as u64);
     }
@@ -283,24 +288,23 @@ fn cutoff_from_newest(
         "SELECT ts, {} FROM log ORDER BY ts DESC, id DESC",
         LOG_SIZE_EXPR
     );
-    let mut stmt = tx
-        .prepare(&sql)
-        .map_err(|e| DbError::Sqlite(t!("db.log_delete_total", err = e).to_string()))?;
-    let mut rows = stmt
-        .query([])
-        .map_err(|e| DbError::Sqlite(t!("db.log_delete_total", err = e).to_string()))?;
+    let mut stmt = tx.prepare(&sql).map_err(|e| {
+        DbError::Sqlite(t!("logd.err_db_op", op = "log_delete_total", err = e).to_string())
+    })?;
+    let mut rows = stmt.query([]).map_err(|e| {
+        DbError::Sqlite(t!("logd.err_db_op", op = "log_delete_total", err = e).to_string())
+    })?;
 
     let mut keep = 0u64;
-    while let Some(row) = rows
-        .next()
-        .map_err(|e| DbError::Sqlite(t!("db.log_delete_total", err = e).to_string()))?
-    {
-        let ts: String = row
-            .get(0)
-            .map_err(|e| DbError::Sqlite(t!("db.log_delete_total", err = e).to_string()))?;
-        let size: i64 = row
-            .get(1)
-            .map_err(|e| DbError::Sqlite(t!("db.log_delete_total", err = e).to_string()))?;
+    while let Some(row) = rows.next().map_err(|e| {
+        DbError::Sqlite(t!("logd.err_db_op", op = "log_delete_total", err = e).to_string())
+    })? {
+        let ts: String = row.get(0).map_err(|e| {
+            DbError::Sqlite(t!("logd.err_db_op", op = "log_delete_total", err = e).to_string())
+        })?;
+        let size: i64 = row.get(1).map_err(|e| {
+            DbError::Sqlite(t!("logd.err_db_op", op = "log_delete_total", err = e).to_string())
+        })?;
         keep = keep.saturating_add(size.max(0) as u64);
         if keep > total_byte {
             return Ok(Some(ts));

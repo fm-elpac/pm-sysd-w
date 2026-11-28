@@ -73,7 +73,7 @@ impl Db {
             path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(|e| DbError::Sqlite(t!("db.open", path = path, err = e).to_string()))?;
+        .map_err(|e| DbError::Sqlite(t!("logd.err_open", path = path, err = e).to_string()))?;
         let db = Self {
             conn,
             kind: DbKind::Log { no_index: false },
@@ -87,13 +87,15 @@ impl Db {
         if let Some(parent) = Path::new(path).parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| {
-                    DbError::Sqlite(t!("db.create_dir", path = parent : {:?}, err = e).to_string())
+                    DbError::Sqlite(
+                        t!("db.err_create_dir", path = parent : {:?}, err = e).to_string(),
+                    )
                 })?;
             }
         }
 
         let conn = Connection::open(path)
-            .map_err(|e| DbError::Sqlite(t!("db.open", path = path, err = e).to_string()))?;
+            .map_err(|e| DbError::Sqlite(t!("db.err_open", path = path, err = e).to_string()))?;
         let mut db = Self { conn, kind };
         db.init_or_upgrade(path)?;
         Ok(db)
@@ -114,7 +116,7 @@ impl Db {
             if current > SCHEMA_VERSION {
                 return Err(DbError::Version(
                     t!(
-                        "db.schema_too_new",
+                        "db.err_schema_too_new",
                         current = current,
                         supported = SCHEMA_VERSION
                     )
@@ -133,7 +135,7 @@ impl Db {
     fn check_readonly(&self, path: &str) -> Result<(), DbError> {
         if !meta_table_exists(&self.conn)? {
             return Err(DbError::Corrupt(
-                t!("db.log_db_no_meta", path = path).to_string(),
+                t!("logd.err_log_db_no_meta", path = path).to_string(),
             ));
         }
 
@@ -143,7 +145,7 @@ impl Db {
         if current > SCHEMA_VERSION {
             return Err(DbError::Version(
                 t!(
-                    "db.schema_too_new",
+                    "db.err_schema_too_new",
                     current = current,
                     supported = SCHEMA_VERSION
                 )
@@ -160,7 +162,7 @@ impl Db {
     pub fn vacuum(&mut self) -> Result<(), DbError> {
         self.conn
             .execute_batch("VACUUM;")
-            .map_err(|e| DbError::Sqlite(t!("db.vacuum", err = e).to_string()))
+            .map_err(|e| DbError::Sqlite(t!("db.err_op", op = "vacuum", err = e).to_string()))
     }
 
     /// 锁数据库连接一次并创建单个事务, 执行 `f`, 成功后提交.
@@ -173,12 +175,12 @@ impl Db {
         let tx = self
             .conn
             .transaction()
-            .map_err(|e| DbError::Sqlite(t!("db.begin_tx", err = e).to_string()))?;
+            .map_err(|e| DbError::Sqlite(t!("db.err_begin_tx", err = e).to_string()))?;
 
         match f(&tx) {
             Ok(v) => {
                 tx.commit()
-                    .map_err(|e| DbError::Sqlite(t!("db.commit_tx", err = e).to_string()))?;
+                    .map_err(|e| DbError::Sqlite(t!("db.err_commit_tx", err = e).to_string()))?;
                 Ok(v)
             }
             Err(e) => Err(e),
@@ -213,18 +215,20 @@ fn meta_table_exists(conn: &Connection) -> Result<bool, DbError> {
             [],
             |row| row.get(0),
         )
-        .map_err(|e| DbError::Sqlite(t!("db.meta_table_exists", err = e).to_string()))?;
+        .map_err(|e| {
+            DbError::Sqlite(t!("db.err_op", op = "meta_table_exists", err = e).to_string())
+        })?;
     Ok(n > 0)
 }
 
 /// 校验 `pm_sysd_w_meta` 表中的 `program` 标识
 fn check_meta(conn: &Connection, path: &str, kind: DbKind) -> Result<(), DbError> {
     let program = meta_get_on(conn, "program")?
-        .ok_or_else(|| DbError::Corrupt(t!("db.missing_program_key").to_string()))?;
+        .ok_or_else(|| DbError::Corrupt(t!("db.err_missing_program_key").to_string()))?;
     if program != kind.program() {
         return Err(DbError::Program(
             t!(
-                "db.wrong_program",
+                "db.err_wrong_program",
                 path = path,
                 actual = program,
                 expected = kind.program()
@@ -239,14 +243,14 @@ fn check_meta(conn: &Connection, path: &str, kind: DbKind) -> Result<(), DbError
 fn meta_get_on(conn: &Connection, key: &str) -> Result<Option<String>, DbError> {
     let mut stmt = conn
         .prepare("SELECT value FROM pm_sysd_w_meta WHERE key = ?1")
-        .map_err(|e| DbError::Sqlite(t!("db.meta_get", err = e).to_string()))?;
+        .map_err(|e| DbError::Sqlite(t!("db.err_op", op = "meta_get", err = e).to_string()))?;
     let mut rows = stmt
         .query_map(params![key], |row| row.get::<_, String>(0))
-        .map_err(|e| DbError::Sqlite(t!("db.meta_get", err = e).to_string()))?;
+        .map_err(|e| DbError::Sqlite(t!("db.err_op", op = "meta_get", err = e).to_string()))?;
     match rows.next() {
         Some(v) => v
             .map(Some)
-            .map_err(|e| DbError::Sqlite(t!("db.meta_get", err = e).to_string())),
+            .map_err(|e| DbError::Sqlite(t!("db.err_op", op = "meta_get", err = e).to_string())),
         None => Ok(None),
     }
 }
@@ -258,7 +262,7 @@ fn meta_set_on(conn: &Connection, key: &str, value: &str) -> Result<(), DbError>
          ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         params![key, value],
     )
-    .map_err(|e| DbError::Sqlite(t!("db.meta_set", err = e).to_string()))?;
+    .map_err(|e| DbError::Sqlite(t!("db.err_op", op = "meta_set", err = e).to_string()))?;
     Ok(())
 }
 
@@ -266,7 +270,7 @@ fn meta_set_on(conn: &Connection, key: &str, value: &str) -> Result<(), DbError>
 fn meta_schema_version(conn: &Connection) -> Result<u32, DbError> {
     meta_get_on(conn, "schema_version")?
         .and_then(|v| v.parse::<u32>().ok())
-        .ok_or_else(|| DbError::Corrupt(t!("db.missing_schema_version").to_string()))
+        .ok_or_else(|| DbError::Corrupt(t!("db.err_missing_schema_version").to_string()))
 }
 
 /// 初始化新建数据库: 建表 / 建索引 并写入初始元信息
@@ -288,10 +292,10 @@ fn init_new_db(tx: &Transaction, kind: DbKind) -> Result<(), DbError> {
 /// 按数据库类型执行建表与 (可选的) 建索引 SQL
 fn create_schema(tx: &Transaction, kind: DbKind) -> Result<(), DbError> {
     tx.execute_batch(kind.tables_sql())
-        .map_err(|e| DbError::Sqlite(t!("db.create_tables", err = e).to_string()))?;
+        .map_err(|e| DbError::Sqlite(t!("db.err_create_tables", err = e).to_string()))?;
     if let Some(idx) = kind.index_sql() {
         tx.execute_batch(idx)
-            .map_err(|e| DbError::Sqlite(t!("db.create_indexes", err = e).to_string()))?;
+            .map_err(|e| DbError::Sqlite(t!("db.err_create_indexes", err = e).to_string()))?;
     }
     Ok(())
 }
@@ -304,7 +308,7 @@ fn upgrade(tx: &Transaction, current: u32, kind: DbKind) -> Result<(), DbError> 
             create_schema(tx, kind)?;
         } else {
             return Err(DbError::Version(
-                t!("db.unknown_migration", target = target).to_string(),
+                t!("db.err_unknown_migration", target = target).to_string(),
             ));
         }
     }

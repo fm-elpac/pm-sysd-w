@@ -155,10 +155,11 @@ async fn restart_always() {
     let (sysd, _logd, _dir) = make_sysd(&text);
 
     svc_start(&sysd, "t.service").await.unwrap();
+    // 每次自动重启都会真实启动并退出, 计数必须持续增长.
     pump_until(&sysd, |s| {
         Box::pin(async move {
             let st = status(s, "t.service").await.unwrap();
-            service_status(&st).restart_count >= 1
+            service_status(&st).restart_count >= 2
         })
     })
     .await;
@@ -472,4 +473,38 @@ async fn exec_stop_failure_marks_failed() {
     svc_start(&sysd, "t.service").await.unwrap();
     svc_stop(&sysd, "t.service").await.unwrap();
     assert!(is_failed(&sysd, "t.service").await);
+}
+
+#[tokio::test]
+async fn restart_uses_new_config_after_daemon_reload() {
+    let (sysd, _logd, dir) = make_sysd(&unit_conf(&run_cmd(), ""));
+    svc_start(&sysd, "t.service").await.unwrap();
+
+    // daemon-reload 把 ExecStart 改成失败的 oneshot; restart 应使用新配置.
+    let text = unit_conf(&fail_cmd(), r#""env:Service.Type" = "oneshot""#);
+    std::fs::write(dir.path().join("c.toml"), text).unwrap();
+    daemon_reload(&sysd).await.unwrap();
+
+    // 旧实例正常停止, 新配置的启动失败
+    assert!(svc_restart(&sysd, "t.service").await.is_err());
+    pump_until(&sysd, |s| {
+        Box::pin(async move { is_failed(s, "t.service").await })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn restart_removed_unit_stops_then_start_fails() {
+    let (sysd, _logd, dir) = make_sysd(&unit_conf(&run_cmd(), ""));
+    svc_start(&sysd, "t.service").await.unwrap();
+
+    // daemon-reload 移除 unit: 调用的 restart 先按旧配置 stop, 再启动失败.
+    std::fs::write(dir.path().join("c.toml"), "pm_tc = 1\n").unwrap();
+    daemon_reload(&sysd).await.unwrap();
+
+    let e = svc_restart(&sysd, "t.service").await.unwrap_err();
+    assert!(e.to_string().contains("not found"), "{}", e);
+    // 已从配置移除, 也不再是 ServiceD 的运行中 service
+    assert!(status(&sysd, "t.service").await.is_err());
+    assert!(unit_state(&sysd, "t.service").await.is_none());
 }

@@ -69,7 +69,7 @@ async fn readonly_connection_rejects_modifying_command() {
     assert!(matches!(&res, SdRes::Err(SdResErr::M(m)) if m.contains("read-only")));
 
     // 只读连接尝试修改命令后, 服务器关闭连接.
-    assert!(matches!(client.recv().await, Err(_)));
+    assert!(client.recv().await.is_err());
 
     conn.await.unwrap();
 }
@@ -98,7 +98,7 @@ async fn handshake_timeout_closes_connection() {
     tokio::task::yield_now().await;
     tokio::time::advance(SYSD_LIMIT_IPC_HANDSHAKE_TIMEOUT_MS + Duration::from_millis(10)).await;
 
-    assert!(matches!(client.recv().await, Err(_)));
+    assert!(client.recv().await.is_err());
 
     conn.await.unwrap();
 }
@@ -134,7 +134,7 @@ async fn idle_timeout_closes_connection_after_handshake() {
     tokio::task::yield_now().await;
     tokio::time::advance(SYSD_LIMIT_IPC_IDLE_TIMEOUT_MS + Duration::from_millis(10)).await;
 
-    assert!(matches!(client.recv().await, Err(_)));
+    assert!(client.recv().await.is_err());
 
     conn.await.unwrap();
 }

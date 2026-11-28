@@ -49,7 +49,8 @@ pm-sysd-log --user --clean
   automatically once per hour on a fixed schedule. The total log data size is
   also checked every 10 minutes and cleaned up immediately when it exceeds the
   limit. These can be changed with `[env] SYSD_LOG_CLEAN_M` /
-  `SYSD_LOG_CLEAN_SIZE_S` / `SYSD_LOG_RETENTION_M` (see `config.md`).
+  `SYSD_LOG_CLEAN_SIZE_S` / `SYSD_LOG_RETENTION_M` (see `config.md`); changes
+  take effect after a `daemon-reload`, without restarting pm-sysd-init.
 
 - If `SYSD_LOG_FILE_DIR` is configured, logs are stored in `ULID.log` files
   under that directory and queries read them in time order, paging with a

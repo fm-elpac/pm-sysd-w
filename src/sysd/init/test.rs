@@ -171,3 +171,42 @@ async fn run_bad_conf_returns_error() {
     .await;
     assert!(r.is_err());
 }
+
+#[tokio::test]
+async fn run_logd_startup_failure_returns_error() {
+    let dir = TempDir::new("init");
+    let db = dir.path().join("main.db");
+    let log_path = dir.path().join("log-as-dir.db");
+    // 日志数据库路径为目录, LogD 启动必然失败
+    std::fs::create_dir(&log_path).unwrap();
+
+    let text = format!(
+        r#"pm_tc = 1
+
+[env]
+SYSD_DB = "{}"
+SYSD_DB_LOG = "{}"
+"#,
+        test_util::toml_str(&db.to_string_lossy()),
+        test_util::toml_str(&log_path.to_string_lossy()),
+    );
+    let conf_path = dir.path().join("c.toml");
+    std::fs::write(&conf_path, text).unwrap();
+    let conf_path = conf_path.to_string_lossy().into_owned();
+
+    let instance = Instance::Machine(format!("init_logd_fail_{}", std::process::id()));
+    // 修复前启动错误只发给 startup_rx, Server 主循环不会退出, 此超时会触发
+    let r = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        super::run_with_reloader(
+            instance,
+            conf_path,
+            noop_print_version,
+            Box::new(test_util::TestReloader),
+            SysdLimit::default(),
+        ),
+    )
+    .await
+    .expect("init did not exit after LogD startup failure");
+    assert!(r.is_err());
+}

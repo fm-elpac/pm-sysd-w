@@ -108,7 +108,7 @@ impl ServerSender {
         self.tx
             .send(accept::ServerM::Exit(r))
             .await
-            .map_err(|_| SysdError::Failed(t!("sysd.server_stopped").to_string()))
+            .map_err(|_| SysdError::Failed(t!("sysd.err_stopped", name = "server").to_string()))
     }
 
     /// 设置 route 依赖的组件 (由 init 启动任务在 LogD / UnitD 创建后发送)
@@ -122,7 +122,7 @@ impl ServerSender {
         self.tx
             .send(accept::ServerM::SetD(logd, unitd, db, whoami))
             .await
-            .map_err(|_| SysdError::Failed(t!("sysd.server_stopped").to_string()))
+            .map_err(|_| SysdError::Failed(t!("sysd.err_stopped", name = "server").to_string()))
     }
 
     /// 更新限制配置 (由 init 启动任务在配置加载后发送)
@@ -130,6 +130,6 @@ impl ServerSender {
         self.tx
             .send(accept::ServerM::SetLimit(limit))
             .await
-            .map_err(|_| SysdError::Failed(t!("sysd.server_stopped").to_string()))
+            .map_err(|_| SysdError::Failed(t!("sysd.err_stopped", name = "server").to_string()))
     }
 }

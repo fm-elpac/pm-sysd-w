@@ -1,5 +1,11 @@
 //! UnitD actor 集成测试 (unit 管理: 配置, enable/mask, daemon-reload, default target).
 
+#[cfg(unix)]
+use std::time::Duration;
+
+#[cfg(unix)]
+use tokio::sync::oneshot;
+
 use crate::{
     conf::{UnitType, limit::SysdLimit},
     db::{DbClient, UnitState},
@@ -7,6 +13,9 @@ use crate::{
     sysd::test_util::*,
     sysu::{EnableSta, LoadSta, UnitSta},
 };
+
+#[cfg(unix)]
+use crate::{sysd::UnitDM, test::TempDir};
 
 #[tokio::test]
 async fn unknown_unit() {
@@ -408,4 +417,49 @@ async fn daemon_reload_reads_mask_enable_from_db() {
 
     // reload 后 从数据库重新读取到 enabled.
     assert!(unit_enabled(&sysd, "t.service").await);
+}
+
+/// 优雅停止超时后, UnitD 应改发 KillAll 强制终止, 而不是一直等待.
+#[cfg(unix)]
+#[tokio::test]
+async fn exit_kills_after_stop_timeout() {
+    let dir = TempDir::new("sysd");
+    let script = dir.path().join("ignore-term.sh");
+    std::fs::write(&script, "trap '' TERM\nwhile true; do :; done\n").unwrap();
+
+    let text = format!(
+        r#"pm_tc = 1
+
+[env]
+SYSD_TIMEOUT_STOP_S = "1"
+
+[[t.sysd]]
+"env:Unit" = "t.service"
+"env:Service.ExecStart" = "sh {}"
+"env:Service.TimeoutStopSec" = "60"
+"#,
+        script.display()
+    );
+    let (sysd, _logd, _dir) = make_sysd(&text);
+    svc_start(&sysd, "t.service").await.unwrap();
+    assert!(is_active(&sysd, "t.service").await);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        is_active(&sysd, "t.service").await,
+        "service exited on its own"
+    );
+
+    let (tx, rx) = oneshot::channel();
+    let start = std::time::Instant::now();
+    sysd.send(UnitDM::Exit(tx)).await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), rx)
+        .await
+        .expect("exit timed out")
+        .expect("UnitD stopped before replying");
+    assert!(result.is_ok(), "exit failed: {:?}", result.err());
+    assert!(
+        start.elapsed() >= Duration::from_secs(1),
+        "exit did not wait for the stop timeout: {:?}",
+        start.elapsed()
+    );
 }

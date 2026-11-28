@@ -2,9 +2,13 @@
 //!
 //! 本模块负责两种自动清理:
 //!
-//! - 固定周期清理: 每隔 `clean_interval` 无条件计算清理边界时间, 并执行一次清理.
-//! - 条件清理: 每隔 `clean_size_interval` 检查日志数据总大小, 只有超过
-//!   `total_byte` 时才执行清理.
+//! - 固定周期清理: 每隔 `log_clean_interval` 无条件计算清理边界时间, 并执行一次清理.
+//! - 条件清理: 每隔 `log_clean_size_interval` 检查日志数据总大小, 只有超过
+//!   `log_total_byte` 时才执行清理.
+//!
+//! 运行时配置 [`LogdConf`] 由 [`LogD::set_conf`](crate::logd::LogD::set_conf) 更新,
+//! 内部 task 通过 watch 接收端感知变化: 间隔变化后按新间隔重新计时,
+//! 其余参数在下一次使用时读取新值.
 //!
 //! 手动清理 ([`LogClean::clean`]) 把回复通道投递给同一个内部 task,
 //! 只等待投递完成, 不等待清理完成. 所有清理都在内部 task 中阻塞完成, 因此同一时间只运行
@@ -28,14 +32,14 @@ use std::{
 
 use chrono::{SecondsFormat, Utc};
 use log::{debug, error};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
     jsonl::{SdRes, SdResErr, SdResLogClean},
     sysd::send_reply,
 };
 
-use super::{BatchIn, CleanReq, LogBatch, LogdError, log_file};
+use super::{BatchIn, CleanReq, LogBatch, LogdConf, LogdError, log_file};
 
 /// 日志数据位置 (条件清理时用于检查日志数据总大小)
 #[derive(Debug, Clone)]
@@ -63,14 +67,12 @@ pub struct LogClean {
 impl LogClean {
     /// 启动日志自动清理调度 task, 返回句柄.
     ///
+    /// `conf` 为运行时配置接收端 (由 [`LogD`](crate::logd::LogD) 持有发送端).
     /// `data` 为日志数据位置, 用于条件清理检查数据总大小.
     /// 为 `None` 时 (debug 空日志模式) 只执行固定周期清理.
     pub fn spawn(
         batch: LogBatch,
-        clean_interval: Duration,
-        clean_size_interval: Duration,
-        retention: Duration,
-        total_byte: u64,
+        mut conf: watch::Receiver<LogdConf>,
         data: Option<LogDataLoc>,
     ) -> Self {
         let (stop, mut stop_rx) = mpsc::channel::<()>(1);
@@ -82,15 +84,36 @@ impl LogClean {
         let running_task = running.clone();
 
         tokio::spawn(async move {
-            let mut next_clean = tokio::time::Instant::now() + clean_interval;
-            let mut next_size = tokio::time::Instant::now() + clean_size_interval;
+            let init = conf.borrow_and_update().clone();
+            let mut next_clean = tokio::time::Instant::now() + init.log_clean_interval;
+            let mut next_size = tokio::time::Instant::now() + init.log_clean_size_interval;
+            // 配置发送端 (LogD) 是否仍存活
+            let mut conf_alive = true;
 
             loop {
                 tokio::select! {
                     _ = stop_rx.recv() => return,
+                    // 运行时配置更新: 按新间隔重新计时, 立即生效
+                    r = conf.changed(), if conf_alive => {
+                        if r.is_err() {
+                            // 发送端已丢弃 (LogD 退出), 之后不再等待配置通知
+                            conf_alive = false;
+                            continue;
+                        }
+                        let conf = conf.borrow_and_update().clone();
+                        next_clean = tokio::time::Instant::now() + conf.log_clean_interval;
+                        next_size = tokio::time::Instant::now() + conf.log_clean_size_interval;
+                    }
                     // 手动清理: 运行标记已由 `LogClean::clean` 抢占, 清理完成后释放
                     Some(reply) = clean_rx.recv() => {
-                        let resp = match clean_blocking(&batch_task, retention, total_byte).await {
+                        let conf = conf.borrow_and_update().clone();
+                        let resp = match clean_blocking(
+                            &batch_task,
+                            conf.log_retention,
+                            conf.log_total_byte,
+                        )
+                        .await
+                        {
                             Ok(r) => SdRes::LogClean(r),
                             Err(e) => {
                                 // 写入线程已记录清理错误, 这里只把错误回复给请求方
@@ -101,47 +124,50 @@ impl LogClean {
                         send_reply(reply, resp);
                     }
                     _ = tokio::time::sleep_until(next_clean) => {
-                        next_clean = tokio::time::Instant::now() + clean_interval;
+                        let conf = conf.borrow_and_update().clone();
+                        next_clean = tokio::time::Instant::now() + conf.log_clean_interval;
                         // 已有清理在运行 (例如手动清理已投递但尚未开始), 本轮跳过
                         if try_acquire(&running_task) {
                             if let Err(e) =
-                                clean_blocking(&batch_task, retention, total_byte).await
+                                clean_blocking(&batch_task, conf.log_retention, conf.log_total_byte).await
                             {
-                                error!("{}", t!("logd.cleanup_error", err = e));
+                                error!("{}", t!("logd.err_cleanup_error", err = e));
                             }
                             running_task.store(false, Ordering::Release);
                         }
                     }
                     _ = tokio::time::sleep_until(next_size) => {
-                        next_size = tokio::time::Instant::now() + clean_size_interval;
+                        let conf = conf.borrow_and_update().clone();
+                        next_size = tokio::time::Instant::now() + conf.log_clean_size_interval;
                         let Some(data) = data_task.clone() else {
                             continue;
                         };
                         let size = match check_data_size(data).await {
                             Ok(size) => size,
                             Err(e) => {
-                                error!("{}", t!("logd.clean_size_check", err = e));
+                                error!("{}", t!("logd.err_clean_size_check", err = e));
                                 continue;
                             }
                         };
-                        if size > total_byte {
+                        if size > conf.log_total_byte {
                             // debug 属于开发诊断输出, 不做 i18n
                             debug!(
                                 "log clean size check: total={} byte, limit={} byte, cleaning",
-                                size, total_byte
+                                size, conf.log_total_byte
                             );
                             if try_acquire(&running_task) {
                                 if let Err(e) =
-                                    clean_blocking(&batch_task, retention, total_byte).await
+                                    clean_blocking(&batch_task, conf.log_retention, conf.log_total_byte)
+                                        .await
                                 {
-                                    error!("{}", t!("logd.cleanup_error", err = e));
+                                    error!("{}", t!("logd.err_cleanup_error", err = e));
                                 }
                                 running_task.store(false, Ordering::Release);
                             }
                         } else {
                             debug!(
                                 "log clean size check: total={} byte, limit={} byte, skipping",
-                                size, total_byte
+                                size, conf.log_total_byte
                             );
                         }
                     }
@@ -171,7 +197,7 @@ impl LogClean {
             // 请求方可能已取消等待, send_reply 内部只记录错误
             send_reply(
                 reply,
-                SdRes::Err(SdResErr::M(t!("logd.clean_running").to_string())),
+                SdRes::Err(SdResErr::M(t!("logd.err_clean_running").to_string())),
             );
             return Ok(());
         }
@@ -220,21 +246,21 @@ async fn clean_blocking(
     tokio::task::spawn_blocking(move || {
         batch
             .send(BatchIn::Clean(cmd))
-            .map_err(|e| LogdError::Msg(t!("logd.send_clean", err = e).to_string()))?;
+            .map_err(|e| LogdError::Msg(t!("logd.err_send_clean", err = e).to_string()))?;
         reply_rx
             .blocking_recv()
-            .map_err(|_| LogdError::Msg(t!("logd.batch_stopped").to_string()))?
+            .map_err(|_| LogdError::Msg(t!("logd.err_batch_stopped").to_string()))?
             .map_err(LogdError::Msg)
     })
     .await
-    .map_err(|e| LogdError::Msg(t!("logd.clean_task", err = e).to_string()))?
+    .map_err(|e| LogdError::Msg(t!("logd.err_clean_task", err = e).to_string()))?
 }
 
 /// 在阻塞线程中检查日志数据总大小, 避免阻塞 async 线程
 async fn check_data_size(data: LogDataLoc) -> Result<u64, LogdError> {
     tokio::task::spawn_blocking(move || data_total_size(&data))
         .await
-        .map_err(|e| LogdError::Msg(t!("logd.clean_size_task", err = e).to_string()))?
+        .map_err(|e| LogdError::Msg(t!("logd.err_clean_size_task", err = e).to_string()))?
 }
 
 /// 检查日志数据总大小.
@@ -243,8 +269,9 @@ async fn check_data_size(data: LogDataLoc) -> Result<u64, LogdError> {
 fn data_total_size(data: &LogDataLoc) -> Result<u64, LogdError> {
     match data {
         LogDataLoc::Db(path) => {
-            let meta = fs::metadata(path)
-                .map_err(|e| LogdError::Io(t!("logd.stat", path = path, err = e).to_string()))?;
+            let meta = fs::metadata(path).map_err(|e| {
+                LogdError::Io(t!("logd.err_stat", path = path, err = e).to_string())
+            })?;
             Ok(meta.len())
         }
         LogDataLoc::FileDir(dir) => log_file::total_size(dir),

@@ -219,6 +219,8 @@ The `[env]` section (optional) holds pm-sysd-w's own settings:
 | `SYSD_LOG_RETENTION_M`           | non-negative integer | no       | `4320` (72 hours)     | Log retention period in minutes                                        |
 | `SYSD_LOG_RATE_LIMIT_INTERVAL_S` | non-negative integer | no       | `30` (seconds)        | Log rate limit interval in seconds, `0` disables                       |
 | `SYSD_LOG_RATE_LIMIT_BURST_N`    | non-negative integer | no       | `10000`               | Log rate limit burst count, `0` disables                               |
+| `SYSD_TIMEOUT_STOP_S`            | non-negative integer | no       | `300` (seconds)       | Global shutdown timeout in seconds                                     |
+| `SYSD_LOG_RO_QUERY_TIMEOUT_MS`   | non-negative integer | no       | `10000` (10 seconds)  | Timeout of a single log query in ms; `0` disables it                   |
 
 - `SYSD_DB` and `SYSD_DB_LOG` are read only at startup; `daemon-reload` does not
   change them.
@@ -268,8 +270,28 @@ The `[env]` section (optional) holds pm-sysd-w's own settings:
   interval are dropped, and a `lost` summary entry is written. Either value set
   to `0` disables rate limiting.
 
-- All settings above are read only at startup; `daemon-reload` does not change
-  them.
+- `SYSD_TIMEOUT_STOP_S` is measured in seconds and is the global shutdown
+  timeout. On exit, all services are asked to stop gracefully first; services
+  still running after this timeout are force-killed. The stop timeout of a
+  single unit is still controlled by `Service.TimeoutStopSec`. In Windows
+  service mode, twice this value is used as the SCM preshutdown timeout.
+
+- `SYSD_LOG_RO_QUERY_TIMEOUT_MS` is measured in milliseconds and is the timeout
+  of a single `pm-sysd-log --query` query; `0` disables the timeout. When it
+  times out, pm-sysd-init kills the query process and the query fails. The next
+  query starts a new query process. After a `daemon-reload`, a query that is
+  already running keeps the old value, and later queries use the new value.
+
+- The following log settings take effect after a `daemon-reload`, without
+  restarting pm-sysd-init: `SYSD_LOG_FILE_BYTE`, `SYSD_LOG_TOTAL_BYTE`,
+  `SYSD_LOG_CLEAN_M`, `SYSD_LOG_CLEAN_SIZE_S`, `SYSD_LOG_RETENTION_M`,
+  `SYSD_LOG_RO_QUERY_TIMEOUT_MS`.
+
+- All other settings are read only at startup; `daemon-reload` does not change
+  them: `SYSD_DB`, `SYSD_DB_LOG`, `SYSD_DB_LOG_NO_INDEX`, `SYSD_LOG_FILE_DIR`,
+  `SYSD_TIMEOUT_STOP_S`. `SYSD_LOG_RATE_LIMIT_INTERVAL_S` and
+  `SYSD_LOG_RATE_LIMIT_BURST_N` only affect units created after a
+  `daemon-reload`; already created units keep the old values.
 
 - For a comparison and guidance on the three log write modes (indexed / no index
   / log file), see `log.md`.

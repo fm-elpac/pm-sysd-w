@@ -58,7 +58,7 @@ impl Listener {
             Err(e) => {
                 error!(
                     "{}",
-                    t!("p_w.create_replacement_pipe", name = self.addr, err = e)
+                    t!("p_w.err_create_replacement_pipe", name = self.addr, err = e)
                 );
                 return Err(e);
             }
@@ -77,7 +77,7 @@ impl Listener {
         server
             .connect()
             .await
-            .map_err(|e| PwError::Ipc(t!("p_w.pipe_connect", err = e).to_string()))?;
+            .map_err(|e| PwError::Ipc(t!("p_w.err_pipe_connect", err = e).to_string()))?;
         Ok(server)
     }
 }
@@ -101,17 +101,17 @@ pub async fn connect(
                 let code = e.raw_os_error();
                 if code == Some(ERROR_FILE_NOT_FOUND.0 as i32) {
                     return Err(PwError::NotFound(
-                        t!("p_w.connect_pipe_not_found", name = pipe_name).to_string(),
+                        t!("p_w.err_connect_pipe_not_found", name = pipe_name).to_string(),
                     ));
                 }
                 if code == Some(ERROR_ACCESS_DENIED.0 as i32) {
                     return Err(PwError::Permission(
-                        t!("p_w.connect_pipe_denied", name = pipe_name).to_string(),
+                        t!("p_w.err_connect_pipe_denied", name = pipe_name).to_string(),
                     ));
                 }
                 if Instant::now() >= deadline {
                     return Err(PwError::Ipc(
-                        t!("p_w.connect_pipe_error", name = pipe_name, code = code : {:?})
+                        t!("p_w.err_connect_pipe_error", name = pipe_name, code = code : {:?})
                             .to_string(),
                     ));
                 }

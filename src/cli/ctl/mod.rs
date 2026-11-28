@@ -59,11 +59,11 @@ pub fn main(a: Vec<String>) -> Result<(), ExitCode> {
 
     // 在发送命令之前, 先做命令语法检查
     if args.now && !matches!(args.command.as_str(), "enable" | "disable" | "mask") {
-        eprintln!("{}", t!("cli.ctl.now_requires"));
+        eprintln!("{}", t!("cli.ctl.err_now_requires"));
         return Err(ExitCode::FAILURE);
     }
     if args.json && args.command != "whoami" {
-        eprintln!("{}", t!("cli.ctl.json_requires"));
+        eprintln!("{}", t!("cli.ctl.err_json_requires"));
         return Err(ExitCode::FAILURE);
     }
 
@@ -201,7 +201,9 @@ async fn list_units_paged(stream: &mut crate::pa::SysdClient) -> Result<u8, CtlE
             }
             SdRes::Err(err) => return Err(CtlError::Msg(err.msg())),
             _ => {
-                return Err(CtlError::Msg(t!("cli.unexpected_response").to_string()));
+                return Err(CtlError::Msg(
+                    t!("cli.err_unexpected_init_response").to_string(),
+                ));
             }
         }
     }

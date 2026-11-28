@@ -80,9 +80,9 @@ impl Serialize for SubProcName {
 /// SubProc 的 input 消息 (Sm / Actor 发送给 SubProc 的控制命令)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum SubProcMI {
-    /// 优雅终止 (Linux: SIGTERM, Windows: 暂为空操作)
+    /// 优雅终止 (Linux: SIGTERM, Windows: taskkill /PID)
     Term,
-    /// 强制终止 (Linux: SIGKILL, Windows: 现有功能)
+    /// 强制终止 (Linux: SIGKILL)
     Kill,
 }
 
@@ -95,13 +95,18 @@ pub enum SubProcMO {
     Exited(SubProcInfo),
     /// 等待进程退出失败
     WaitFailed { info: SubProcInfo, err: SysdError },
+    /// 强制终止进程失败 (进程可能仍在运行)
+    ControlFailed { info: SubProcInfo, err: SysdError },
 }
 
 impl SubProcMO {
     /// 事件对应的进程信息
     pub fn info(&self) -> &SubProcInfo {
         match self {
-            Self::Started(info) | Self::Exited(info) | Self::WaitFailed { info, .. } => info,
+            Self::Started(info)
+            | Self::Exited(info)
+            | Self::WaitFailed { info, .. }
+            | Self::ControlFailed { info, .. } => info,
         }
     }
 }
@@ -187,7 +192,7 @@ impl SubProc {
         } = spec;
         if cmdline.is_empty() {
             return Err(SysdError::Failed(
-                t!("sysd.exec_command_empty", name = &name).to_string(),
+                t!("sysd.err_exec_command_empty", name = &name).to_string(),
             ));
         }
 
@@ -245,7 +250,7 @@ impl SubProc {
     /// 下发控制命令
     async fn send(&self, mi: SubProcMI) -> Result<(), SysdError> {
         self.mi_tx.send(mi).await.map_err(|_| {
-            SysdError::Failed(t!("sysd.subproc_stopped", name = &self.name).to_string())
+            SysdError::Failed(t!("sysd.err_subproc_stopped", name = &self.name).to_string())
         })
     }
 }
@@ -277,21 +282,25 @@ async fn monitor<M, F>(
     M: Send + 'static,
     F: Fn(SubProcMO) -> M + Send + Sync + 'static,
 {
+    /// 等待中的事件
+    enum Next {
+        Exited(Result<std::process::ExitStatus, PaError>),
+        Cmd(Option<SubProcMI>),
+    }
+
     // 先上报 Started, 保证 Started 先于 Exited 入队
     if tx
         .send(map_event(SubProcMO::Started(info.clone())))
         .await
         .is_err()
     {
-        error!("{}", t!("sysd.subproc_event_closed_sub", name = info.name));
+        error!(
+            "{}",
+            t!("sysd.err_subproc_event_closed_sub", name = info.name)
+        );
     }
 
     loop {
-        enum Next {
-            Exited(Result<std::process::ExitStatus, PaError>),
-            Cmd(Option<SubProcMI>),
-        }
-
         // 在独立作用域中等待, 确保 `exit` future 在 kill 分支前释放
         let next = {
             let exit = child.wait();
@@ -311,33 +320,43 @@ async fn monitor<M, F>(
                 if let Err(e) = child.term() {
                     error!(
                         "{}",
-                        t!("sysd.subproc_term_failed", name = info.name, err = e)
+                        t!("sysd.err_subproc_term_failed", name = info.name, err = e)
                     );
                 }
             }
-            Next::Cmd(Some(SubProcMI::Kill)) => {
-                if kill_child(&mut child, &info.name).await {
+            Next::Cmd(Some(SubProcMI::Kill)) => match child.kill().await {
+                Ok(()) => {
                     let r = child.wait().await;
                     finish(&tx, &map_event, info, r).await;
                     return;
                 }
-            }
+                Err(e) => {
+                    let err = SysdError::Failed(e.to_string());
+                    error!(
+                        "{}",
+                        t!("sysd.err_subproc_kill_failed", name = info.name, err = e)
+                    );
+                    let name = info.name.clone();
+                    if tx
+                        .send(map_event(SubProcMO::ControlFailed { info, err }))
+                        .await
+                        .is_err()
+                    {
+                        error!("{}", t!("sysd.err_subproc_event_closed_sub", name = name));
+                    }
+                    return;
+                }
+            },
             Next::Cmd(None) => {
                 // 控制端已关闭 (SubProc 被丢弃): 终止进程后退出 (失败已记录日志)
-                kill_child(&mut child, &info.name).await;
+                if let Err(e) = child.kill().await {
+                    error!(
+                        "{}",
+                        t!("sysd.err_subproc_kill_failed", name = info.name, err = e)
+                    );
+                }
                 return;
             }
-        }
-    }
-}
-
-/// 强制终止进程 (失败时记录日志), 返回是否成功
-async fn kill_child(child: &mut NativeProc, name: &SubProcName) -> bool {
-    match child.kill().await {
-        Ok(()) => true,
-        Err(e) => {
-            error!("{}", t!("sysd.subproc_kill_failed", name = name, err = e));
-            false
         }
     }
 }
@@ -365,6 +384,6 @@ async fn finish<M, F>(
     };
     let name = event.info().name.clone();
     if tx.send(map_event(event)).await.is_err() {
-        error!("{}", t!("sysd.subproc_event_closed_sub", name = name));
+        error!("{}", t!("sysd.err_subproc_event_closed_sub", name = name));
     }
 }

@@ -6,8 +6,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::{
     conf::limit::SysdLimit,
     jsonl::{
-        Hello, SdReq, SdRes, SdResErr, check_version, decode_frame, decode_hello, encode_frame,
-        encode_hello,
+        Hello, SdReq, SdRes, check_version, decode_frame, decode_hello, encode_frame, encode_hello,
     },
     pa::{PaError, SysdConn},
 };
@@ -48,7 +47,14 @@ pub(super) fn handle_accept(
 
         // 连接已关闭, 通知主循环恢复并发计数
         if close_tx.send(ConnClose { ro }).await.is_err() {
-            error!("{}", t!("sysd.send_conn_close_failed"));
+            error!(
+                "{}",
+                t!(
+                    "sysd.err_send_stopped",
+                    what = "conn close",
+                    dest = "server"
+                )
+            );
         }
     });
 }
@@ -80,11 +86,11 @@ pub(super) async fn handle_conn(
         Ok(()) => {}
         Err(PaError::Eof) => return,
         Err(PaError::Timeout(_)) => {
-            error!("{}", t!("sysd.handshake_timeout"));
+            error!("{}", t!("sysd.err_handshake_timeout"));
             return;
         }
         Err(e) => {
-            error!("{}", t!("sysd.handshake_recv", err = e));
+            error!("{}", t!("sysd.err_handshake_recv", err = e));
             return;
         }
     }
@@ -94,39 +100,26 @@ pub(super) async fn handle_conn(
         Ok(line) => match decode_hello(&line) {
             Ok(h) => h,
             Err(e) => {
-                error!("{}", t!("sysd.handshake_decode", err = e));
+                error!("{}", t!("sysd.err_handshake_decode", err = e));
                 return;
             }
         },
         Err(PaError::Eof) => return,
         Err(e) => {
-            error!("{}", t!("sysd.handshake_recv", err = e));
+            error!("{}", t!("sysd.err_handshake_recv", err = e));
             return;
         }
     };
 
     // 版本不一致: 向对方发送自己的版本, 然后关闭连接
     if let Err(e) = check_version(&hello) {
-        error!("{}", t!("sysd.handshake_version", err = e));
-        if let Ok(line) = encode_hello(&Hello::new()) {
-            if let Err(e) = conn.send(line).await {
-                error!("{}", t!("sysd.send_handshake_version", err = e));
-            }
-        }
+        error!("{}", t!("sysd.err_handshake_version", err = e));
+        send_hello(&mut conn).await;
         return;
     }
 
-    match encode_hello(&Hello::new()) {
-        Ok(line) => {
-            if let Err(e) = conn.send(line).await {
-                error!("{}", t!("sysd.handshake_send", err = e));
-                return;
-            }
-        }
-        Err(e) => {
-            error!("{}", t!("sysd.handshake_encode", err = e));
-            return;
-        }
+    if !send_hello(&mut conn).await {
+        return;
     }
 
     loop {
@@ -139,7 +132,7 @@ pub(super) async fn handle_conn(
                 return;
             }
             Err(e) => {
-                error!("{}", t!("sysd.recv", err = e));
+                error!("{}", t!("sysd.err_recv", err = e));
                 return;
             }
         }
@@ -148,7 +141,7 @@ pub(super) async fn handle_conn(
             Ok(line) => match decode_frame::<SdReq>(&line) {
                 Ok(c) => c,
                 Err(e) => {
-                    error!("{}", t!("sysd.decode_command", err = e));
+                    error!("{}", t!("sysd.err_decode_command", err = e));
                     return;
                 }
             },
@@ -157,17 +150,17 @@ pub(super) async fn handle_conn(
                 return;
             }
             Err(e) => {
-                error!("{}", t!("sysd.recv", err = e));
+                error!("{}", t!("sysd.err_recv", err = e));
                 return;
             }
         };
 
         // 只读连接只能只读查询, 不能修改
         if ro && !cmd.is_readonly() {
-            error!("{}", t!("sysd.readonly_modify"));
+            error!("{}", t!("sysd.err_readonly_modify"));
             send_conn_resp(
                 &mut conn,
-                &SdRes::Err(SdResErr::M(t!("sysd.readonly_connection").to_string())),
+                &SdRes::err(t!("sysd.err_readonly_connection").to_string()),
             )
             .await;
             return;
@@ -175,10 +168,10 @@ pub(super) async fn handle_conn(
 
         let (tx, rx) = oneshot::channel();
         if let Err(e) = st.route.send(cmd, ro, tx).await {
-            error!("{}", t!("sysd.route_send_failed", err = e));
+            error!("{}", t!("sysd.err_route_send_failed", err = e));
             send_conn_resp(
                 &mut conn,
-                &SdRes::Err(SdResErr::M(t!("sysd.server_stopped").to_string())),
+                &SdRes::err(t!("sysd.err_stopped", name = "server").to_string()),
             )
             .await;
             return;
@@ -186,10 +179,28 @@ pub(super) async fn handle_conn(
 
         let resp = rx
             .await
-            .unwrap_or_else(|_| SdRes::Err(SdResErr::M(t!("sysd.sysd_stopped").to_string())));
+            .unwrap_or_else(|_| SdRes::err(t!("sysd.err_stopped", name = "sysd").to_string()));
         // 发送响应失败, 关闭连接
         if !send_conn_resp(&mut conn, &resp).await {
             return;
+        }
+    }
+}
+
+/// 编码并发送握手消息 (携带自身版本), 返回是否成功
+async fn send_hello(conn: &mut SysdConn) -> bool {
+    let line = match encode_hello(&Hello::new()) {
+        Ok(line) => line,
+        Err(e) => {
+            error!("{}", t!("sysd.err_handshake_encode", err = e));
+            return false;
+        }
+    };
+    match conn.send(line).await {
+        Ok(()) => true,
+        Err(e) => {
+            error!("{}", t!("sysd.err_handshake_send", err = e));
+            false
         }
     }
 }
@@ -202,12 +213,12 @@ async fn send_conn_resp(conn: &mut SysdConn, resp: &SdRes) -> bool {
         Ok(line) => match conn.send(line).await {
             Ok(()) => true,
             Err(e) => {
-                error!("{}", t!("sysd.send_response", err = e));
+                error!("{}", t!("sysd.err_send_response", err = e));
                 false
             }
         },
         Err(e) => {
-            error!("{}", t!("sysd.encode_response", err = e));
+            error!("{}", t!("sysd.err_encode_response", err = e));
             false
         }
     }

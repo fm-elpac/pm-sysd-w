@@ -107,6 +107,9 @@ cargo build --release --features cli_log
 此处描述的是 pm-sysd-w 的 "内部" 开发环境. 由于本项目开源发布,
 实际开发环境可能与此不同.
 
+不得在 Linux 开发环境进行 Windows 交叉编译, 应该去 `win10 测试机` 编译. 如果
+`win10 测试机` 不存在, 就不要做 Windows 的编译.
+
 ### win10 测试机
 
 如果开发环境中存在 `~/dev-vm/` 目录, 需要使用 win10 测试机时, 去阅读其中的文档

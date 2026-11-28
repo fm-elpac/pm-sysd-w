@@ -40,8 +40,15 @@ pub enum M {
     SubProc(SubProcMO),
     /// SubProc 启动失败
     SubProcSpawnFailed { name: SubProcName, err: SysdError },
+    /// SubProc 控制命令发送失败
+    SubProcControlFailed { name: SubProcName, err: SysdError },
     /// 定时器到期
-    Timer(TimerKind),
+    Timer {
+        /// 定时器类别
+        kind: TimerKind,
+        /// 定时器代数
+        generation: u64,
+    },
 }
 
 impl fmt::Debug for ServiceSM {
@@ -65,7 +72,16 @@ impl fmt::Debug for M {
                 .field("name", name)
                 .field("err", err)
                 .finish(),
-            Self::Timer(kind) => f.debug_tuple("Timer").field(kind).finish(),
+            Self::SubProcControlFailed { name, err } => f
+                .debug_struct("SubProcControlFailed")
+                .field("name", name)
+                .field("err", err)
+                .finish(),
+            Self::Timer { kind, generation } => f
+                .debug_struct("Timer")
+                .field("kind", kind)
+                .field("generation", generation)
+                .finish(),
         }
     }
 }
@@ -100,7 +116,19 @@ impl Serialize for M {
                 v.serialize_field("err", err)?;
                 v.end()
             }
-            Self::Timer(kind) => serializer.serialize_newtype_variant("M", 3, "Timer", kind),
+            Self::SubProcControlFailed { name, err } => {
+                let mut v =
+                    serializer.serialize_struct_variant("M", 4, "SubProcControlFailed", 2)?;
+                v.serialize_field("name", name)?;
+                v.serialize_field("err", err)?;
+                v.end()
+            }
+            Self::Timer { kind, generation } => {
+                let mut v = serializer.serialize_struct_variant("M", 3, "Timer", 2)?;
+                v.serialize_field("kind", kind)?;
+                v.serialize_field("generation", generation)?;
+                v.end()
+            }
         }
     }
 }

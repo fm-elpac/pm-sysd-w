@@ -8,12 +8,13 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
+use log::error;
 use tokio::{
     io::{AsyncReadExt, BufReader},
     process::{ChildStdin, ChildStdout},
@@ -27,7 +28,7 @@ use crate::{
         SdReq, SdReqLogRO, SdReqSysd, SdRes, SdResErr, SdResLog, SdResLogDataInfo, SdResLogPage,
         decode_frame, encode_frame,
     },
-    pa::{NativeProc, SpawnOptions, recv_line, send_line},
+    pa::{NativeProc, PaError, SpawnOptions, recv_line, send_line},
     sysd::send_reply,
 };
 
@@ -68,27 +69,48 @@ pub struct LogQuery {
     tx: mpsc::Sender<M>,
     /// 查询串行标记: 只读代理查询一次只处理一个, 忙时直接返回错误
     busy: Arc<AtomicBool>,
+    /// 单次查询超时 (`Duration::ZERO` 表示不超时).
+    ///
+    /// 每条查询开始时读取一次, 因此运行时更新只影响之后的查询.
+    timeout: Arc<RwLock<Duration>>,
 }
 
 impl LogQuery {
     /// 初始化/启动查询 task, 返回句柄.
     ///
-    /// `di` 为返回给非只读查询方的日志数据位置, `limit` 为防御限制配置.
-    pub fn spawn(di: SdResLogDataInfo, limit: &SysdLimit) -> Self {
-        Self::spawn_with(di, limit, Arc::new(query_cmd))
+    /// `di` 为返回给非只读查询方的日志数据位置, `limit` 为防御限制配置,
+    /// `timeout` 为单次查询超时 (`Duration::ZERO` 表示不超时).
+    pub fn spawn(di: SdResLogDataInfo, limit: &SysdLimit, timeout: Duration) -> Self {
+        Self::spawn_with(di, limit, timeout, Arc::new(query_cmd))
     }
 
     /// 测试用: 使用自定义 `--query` 启动命令
     fn spawn_with(
         di: SdResLogDataInfo,
         limit: &SysdLimit,
+        timeout: Duration,
         cmd_fn: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(limit.channel_capacity_n);
         let busy = Arc::new(AtomicBool::new(false));
-        tokio::spawn(query_worker(rx, di, limit.clone(), cmd_fn, busy.clone()));
+        let timeout = Arc::new(RwLock::new(timeout));
+        tokio::spawn(query_worker(
+            rx,
+            di,
+            limit.clone(),
+            cmd_fn,
+            busy.clone(),
+            timeout.clone(),
+        ));
 
-        Self { tx, busy }
+        Self { tx, busy, timeout }
+    }
+
+    /// 更新单次查询超时 (`Duration::ZERO` 表示不超时).
+    ///
+    /// 正在进行的查询使用旧值, 下一次查询使用新值.
+    pub fn set_timeout(&self, timeout: Duration) {
+        *self.timeout.write().expect("query timeout lock poisoned") = timeout;
     }
 
     /// 无阻塞发送一条查询请求 (只等待投递完成, 不等待处理完成).
@@ -112,7 +134,7 @@ impl LogQuery {
         {
             send_reply(
                 reply,
-                SdRes::Err(SdResErr::M(t!("logd.query_busy").to_string())),
+                SdRes::Err(SdResErr::M(t!("logd.err_query_busy").to_string())),
             );
             return Ok(());
         }
@@ -153,6 +175,7 @@ async fn query_worker(
     limit: SysdLimit,
     cmd_fn: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
     busy: Arc<AtomicBool>,
+    timeout: Arc<RwLock<Duration>>,
 ) {
     let mut proc_tx: Option<mpsc::Sender<ProcCmd>> = None;
     let mut proc_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -175,7 +198,9 @@ async fn query_worker(
                     kill_proc(&mut proc_tx, &mut proc_task).await;
                     send_reply(
                         reply,
-                        SdRes::Err(SdResErr::M(t!("sysd.sysd_exiting").to_string())),
+                        SdRes::Err(SdResErr::M(
+                            t!("sysd.err_exiting", name = "sysd").to_string(),
+                        )),
                     );
                     continue;
                 }
@@ -186,6 +211,7 @@ async fn query_worker(
                     di.clone(),
                     limit.clone(),
                     cmd_fn.clone(),
+                    timeout.clone(),
                 );
 
                 let Some(tx) = &proc_tx else {
@@ -195,7 +221,7 @@ async fn query_worker(
                     }
                     send_reply(
                         reply,
-                        SdRes::Err(SdResErr::M(t!("logd.query_stopped").to_string())),
+                        SdRes::Err(SdResErr::M(t!("logd.err_query_stopped").to_string())),
                     );
                     continue;
                 };
@@ -210,7 +236,7 @@ async fn query_worker(
                     };
                     send_reply(
                         reply,
-                        SdRes::Err(SdResErr::M(t!("logd.query_stopped").to_string())),
+                        SdRes::Err(SdResErr::M(t!("logd.err_query_stopped").to_string())),
                     );
                 }
             }
@@ -233,13 +259,14 @@ fn ensure_proc(
     di: SdResLogDataInfo,
     limit: SysdLimit,
     cmd: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    timeout: Arc<RwLock<Duration>>,
 ) {
     if proc_task.is_some() {
         return;
     }
 
     let (tx, rx) = mpsc::channel(1);
-    let task = tokio::spawn(proc_actor(rx, di, limit, cmd));
+    let task = tokio::spawn(proc_actor(rx, di, limit, cmd, timeout));
     *proc_tx = Some(tx);
     *proc_task = Some(task);
 }
@@ -263,6 +290,7 @@ async fn proc_actor(
     di: SdResLogDataInfo,
     limit: SysdLimit,
     cmd: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+    timeout: Arc<RwLock<Duration>>,
 ) {
     let mut proc: Option<QueryProc> = None;
 
@@ -292,9 +320,11 @@ async fn proc_actor(
                     }
                 }
 
-                let res = process_query(&mut proc, &req, &limit).await;
-                send_reply(reply, res);
+                // 每条查询开始时读取一次超时值: 运行中的查询不受 daemon-reload 影响
+                let query_timeout = *timeout.read().expect("query timeout lock poisoned");
+                let res = process_query(&mut proc, &req, &limit, query_timeout).await;
                 busy.store(false, Ordering::SeqCst);
+                send_reply(reply, res);
             }
             None => {
                 // 主 worker 已退出
@@ -306,22 +336,33 @@ async fn proc_actor(
 }
 
 /// 处理一条查询请求: 发送到 `--query` 并等待响应
-async fn process_query(proc: &mut Option<QueryProc>, req: &SdReqLogRO, limit: &SysdLimit) -> SdRes {
-    let Some(p) = proc.as_mut() else {
-        return SdRes::Err(SdResErr::M(t!("logd.query_stopped").to_string()));
-    };
-
-    let frame = match encode_frame(&SdReq::LogRO(req.clone())) {
-        Ok(f) => f,
-        Err(e) => return SdRes::Err(SdResErr::M(e.to_string())),
-    };
-
-    if let Err(e) = send_line(&mut p.stdin, &frame, limit.ipc_send_timeout).await {
-        exit_proc(proc, limit).await;
-        return SdRes::Err(SdResErr::M(e.to_string()));
+async fn process_query(
+    proc: &mut Option<QueryProc>,
+    req: &SdReqLogRO,
+    limit: &SysdLimit,
+    query_timeout: Duration,
+) -> SdRes {
+    if proc.is_none() {
+        return SdRes::Err(SdResErr::M(t!("logd.err_query_stopped").to_string()));
     }
 
-    match recv_line(&mut p.stdout, limit.ipc_recv_timeout, limit.ipc_m_byte).await {
+    let exchange = query_roundtrip(proc, req, limit);
+    let res = if query_timeout.is_zero() {
+        exchange.await
+    } else {
+        match timeout(query_timeout, exchange).await {
+            Ok(r) => r,
+            Err(_) => {
+                // 查询超时: 强制终止进程, 下次查询会重新启动新的 `--query`
+                abort_proc(proc, limit).await;
+                return SdRes::Err(SdResErr::M(
+                    t!("logd.err_query_timeout", ms = query_timeout.as_millis()).to_string(),
+                ));
+            }
+        }
+    };
+
+    match res {
         Ok(line) => match decode_frame::<SdRes>(&line) {
             Ok(res) => res,
             Err(e) => {
@@ -333,6 +374,44 @@ async fn process_query(proc: &mut Option<QueryProc>, req: &SdReqLogRO, limit: &S
             exit_proc(proc, limit).await;
             SdRes::Err(SdResErr::M(e.to_string()))
         }
+    }
+}
+
+/// 向 `--query` 进程发送一条查询, 并读取响应行
+async fn query_roundtrip(
+    proc: &mut Option<QueryProc>,
+    req: &SdReqLogRO,
+    limit: &SysdLimit,
+) -> Result<String, PaError> {
+    let Some(p) = proc.as_mut() else {
+        return Err(PaError::Msg(t!("logd.err_query_stopped").to_string()));
+    };
+
+    let frame =
+        encode_frame(&SdReq::LogRO(req.clone())).map_err(|e| PaError::Msg(e.to_string()))?;
+    send_line(&mut p.stdin, &frame, limit.ipc_send_timeout).await?;
+    recv_line(&mut p.stdout, limit.ipc_recv_timeout, limit.ipc_m_byte).await
+}
+
+/// 查询超时: 强制终止 `--query` 进程, 不等待优雅退出
+async fn abort_proc(proc: &mut Option<QueryProc>, limit: &SysdLimit) {
+    let Some(mut p) = proc.take() else {
+        return;
+    };
+
+    let abort = async {
+        // 进程可能已自行退出, 终止与回收失败只记录日志
+        if let Err(e) = p.child.kill().await {
+            error!("{}", t!("logd.err_query_abort", err = e));
+        }
+        if let Err(e) = p.child.wait().await {
+            error!("{}", t!("logd.err_query_wait", err = e));
+        }
+    };
+
+    // 避免终止操作本身阻塞查询 worker
+    if timeout(limit.ipc_idle_timeout, abort).await.is_err() {
+        error!("{}", t!("logd.err_query_abort_timeout"));
     }
 }
 

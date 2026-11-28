@@ -222,7 +222,7 @@ pub fn print_unit_state(cmd_name: &str, state: Option<SdResUnitState>) -> u8 {
             }
         },
         _ => {
-            eprintln!("{}", t!("sysu.unexpected_unit_state"));
+            eprintln!("{}", t!("sysu.err_unexpected_unit_state"));
             1
         }
     }

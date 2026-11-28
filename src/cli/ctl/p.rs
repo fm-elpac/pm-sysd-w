@@ -6,7 +6,13 @@
 use serde_json;
 
 use crate::{
-    conf::Unit,
+    conf::{
+        INSTALL_WANTED_BY, SERVICE_ENVIRONMENT, SERVICE_EXEC_RELOAD, SERVICE_EXEC_START,
+        SERVICE_EXEC_STOP, SERVICE_REMAIN_AFTER_EXIT, SERVICE_RESTART, SERVICE_RESTART_SEC,
+        SERVICE_TIMEOUT_START_SEC, SERVICE_TIMEOUT_STOP_SEC, SERVICE_TYPE,
+        SERVICE_WORKING_DIRECTORY, UNIT, UNIT_DESCRIPTION, UNIT_START_LIMIT_BURST,
+        UNIT_START_LIMIT_INTERVAL_SEC, Unit, WIN_CREATE_NO_WINDOW,
+    },
     jsonl::{SdReq, SdReqUnitOpRO, SdRes, SdResErr, SdResWhoami},
     sysu::ctl::{
         action_ok_message, print_list_units, print_status, print_timers, print_unit_state,
@@ -67,17 +73,20 @@ pub fn print_response(cmd_name: &str, cmd: &SdReq, resp: SdRes) -> u8 {
         }
         SdRes::Logs(_) => {
             // ctl 不会请求日志, 协议异常
-            eprintln!("{}", t!("cli.ctl.unexpected_logs"));
+            eprintln!("{}", t!("cli.ctl.err_unexpected_response", what = "logs"));
             1
         }
         SdRes::LogClean(_) => {
             // ctl 不会请求日志清理, 协议异常
-            eprintln!("{}", t!("cli.ctl.unexpected_log_clean"));
+            eprintln!(
+                "{}",
+                t!("cli.ctl.err_unexpected_response", what = "log clean")
+            );
             1
         }
         SdRes::Whoami(_) => {
             // whoami 在 ctl 中单独处理, 不会走到这里
-            eprintln!("{}", t!("cli.ctl.unexpected_whoami"));
+            eprintln!("{}", t!("cli.ctl.err_unexpected_response", what = "whoami"));
             1
         }
     }
@@ -106,7 +115,7 @@ pub fn print_whoami(resp: &SdRes, json: bool) -> u8 {
             1
         }
         _ => {
-            eprintln!("{}", t!("cli.ctl.unexpected_whoami"));
+            eprintln!("{}", t!("cli.ctl.err_unexpected_response", what = "whoami"));
             1
         }
     }
@@ -183,72 +192,32 @@ fn config_pairs(c: &Unit) -> Vec<(String, serde_json::Value)> {
         .collect::<Vec<_>>();
 
     vec![
-        ("Unit".to_string(), serde_json::json!(c.name.as_str())),
-        (
-            "Unit.Description".to_string(),
-            serde_json::json!(c.description.as_str()),
+        config_pair(UNIT, c.name.as_str()),
+        config_pair(UNIT_DESCRIPTION, c.description.as_str()),
+        config_pair(UNIT_START_LIMIT_INTERVAL_SEC, c.start_limit_interval_sec),
+        config_pair(UNIT_START_LIMIT_BURST, c.start_limit_burst),
+        config_pair(SERVICE_TYPE, c.service.service_type.as_str()),
+        config_pair(SERVICE_REMAIN_AFTER_EXIT, c.service.remain_after_exit),
+        config_pair(SERVICE_EXEC_START, &c.service.exec_start),
+        config_pair(SERVICE_EXEC_STOP, &c.service.exec_stop),
+        config_pair(SERVICE_EXEC_RELOAD, &c.service.exec_reload),
+        config_pair(SERVICE_RESTART, c.service.restart.as_str()),
+        config_pair(SERVICE_RESTART_SEC, c.service.restart_sec),
+        config_pair(SERVICE_TIMEOUT_START_SEC, c.service.timeout_start_sec),
+        config_pair(SERVICE_TIMEOUT_STOP_SEC, c.service.timeout_stop_sec),
+        config_pair(
+            SERVICE_WORKING_DIRECTORY,
+            c.service.working_directory.clone().unwrap_or_default(),
         ),
-        (
-            "Unit.StartLimitIntervalSec".to_string(),
-            serde_json::json!(c.start_limit_interval_sec),
-        ),
-        (
-            "Unit.StartLimitBurst".to_string(),
-            serde_json::json!(c.start_limit_burst),
-        ),
-        (
-            "Service.Type".to_string(),
-            serde_json::json!(c.service.service_type.as_str()),
-        ),
-        (
-            "Service.RemainAfterExit".to_string(),
-            serde_json::json!(c.service.remain_after_exit),
-        ),
-        (
-            "Service.ExecStart".to_string(),
-            serde_json::json!(&c.service.exec_start),
-        ),
-        (
-            "Service.ExecStop".to_string(),
-            serde_json::json!(&c.service.exec_stop),
-        ),
-        (
-            "Service.ExecReload".to_string(),
-            serde_json::json!(&c.service.exec_reload),
-        ),
-        (
-            "Service.Restart".to_string(),
-            serde_json::json!(c.service.restart.as_str()),
-        ),
-        (
-            "Service.RestartSec".to_string(),
-            serde_json::json!(c.service.restart_sec),
-        ),
-        (
-            "Service.TimeoutStartSec".to_string(),
-            serde_json::json!(c.service.timeout_start_sec),
-        ),
-        (
-            "Service.TimeoutStopSec".to_string(),
-            serde_json::json!(c.service.timeout_stop_sec),
-        ),
-        (
-            "Service.WorkingDirectory".to_string(),
-            serde_json::json!(c.service.working_directory.clone().unwrap_or_default()),
-        ),
-        (
-            "Service.Environment".to_string(),
-            serde_json::json!(environment),
-        ),
-        (
-            "Install.WantedBy".to_string(),
-            serde_json::json!(&c.install.wanted_by),
-        ),
-        (
-            "Win.CreateNoWindow".to_string(),
-            serde_json::json!(c.win.create_no_window),
-        ),
+        config_pair(SERVICE_ENVIRONMENT, environment),
+        config_pair(INSTALL_WANTED_BY, &c.install.wanted_by),
+        config_pair(WIN_CREATE_NO_WINDOW, c.win.create_no_window),
     ]
+}
+
+/// 生成一个配置键值对
+fn config_pair<T: serde::Serialize>(key: &str, value: T) -> (String, serde_json::Value) {
+    (key.to_string(), serde_json::json!(value))
 }
 
 /// 打印 `show` 结果 (`key=value` 格式, key 与配置文件一致)

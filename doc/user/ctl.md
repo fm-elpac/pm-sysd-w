@@ -120,8 +120,10 @@ sqlite-vacuum
 
 - `list-dependencies` 因 unit 间依赖功能尚未实现, 返回空结果.
 
-- `daemon-reload` 重新读取配置文件并刷新 enable/mask 状态. reload 期间执行
-  `enable` / `disable` / `reenable` / `mask` / `unmask` 会报错,
+- `daemon-reload` 重新读取配置文件并刷新 enable/mask 状态, 同时更新日志清理间隔,
+  保留时长, 日志文件大小上限等运行时日志配置.
+
+  reload 期间执行 `enable` / `disable` / `reenable` / `mask` / `unmask` 会报错,
   且不允许并发执行多个 `daemon-reload`.
 
 - `set-default` 初版仅支持 `default.target`, 其它值报错.

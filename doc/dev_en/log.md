@@ -27,6 +27,16 @@ the count is needed. The `pm-sysd-log --query` proxy mode also reports
 
 Defensive limits are in [limit.md](limit.md).
 
+- logd configuration is split in two parts. The immutable `LogdConf0`
+  (`db_log_path`, `db_log_no_index`, `log_file_dir`) is only used at startup, so
+  changing it requires restarting pm-sysd-init. The runtime `LogdConf` (log file
+  size cap, total log data size cap, clean intervals, retention, log query
+  timeout) can be updated at runtime via `LogD::set_conf()` and takes effect
+  immediately. After a successful daemon-reload, UnitD calls `LogD::set_conf()`
+  with the new runtime configuration (a no-op when the configuration is
+  unchanged). The query timeout is read when each query starts, so a query
+  already running keeps the old value.
+
 - The public handle `LogD` is clonable and only holds lightweight data such as
   message senders. `LogSrc` waits for delivery to the `LogUnit` of its unit, and
   the `LogUnit` forwards to the log batch thread with `try_send` (may drop).
@@ -40,7 +50,23 @@ Defensive limits are in [limit.md](limit.md).
   the number of lost entries (see `sysu::log`). The first entry in the output
   range is only used as a baseline; `seq` going backward (src recreated) and
   duplicates are not reported as loss.
-- Each unit's `LogUnit` is held by `UnitD`, unit reclamation is not handled yet.
+- Each unit's `LogUnit` also rate-limits its own logs: at most
+  `Service.LogRateLimitBurst` entries are forwarded within a
+  `Service.LogRateLimitIntervalSec` window, excess entries are dropped and a
+  `lost` summary is written at the end of the window. Either value being `0`
+  means no rate limiting. `LogUnit::set_limit()` updates the parameters at
+  runtime (a no-op when they are unchanged), and `LogUnit::exit()` commands it
+  to exit.
+- The lifecycle of each unit's `LogUnit`: `UnitD` only holds `LogUnit`s of units
+  present in the current configuration. After a successful daemon-reload it
+  calls `set_limit()` on the retained units to update rate limits, and hands the
+  `LogUnit`s of disappeared units to `ServiceD` via
+  `ServiceDM::Reload(ServiceDR)`.
+
+  `ServiceD` keeps only the `LogUnit`s whose services are still running. It
+  calls `LogUnit::exit()` before dropping a `LogUnit` when the corresponding
+  service stops or no running service exists. As its last step before exit,
+  `UnitD` also calls `exit()` on all of its own `LogUnit`s.
 - The log batch thread keeps an internal buffer and checks both the
   pending-entry count (`SYSD_LIMIT_LOG_PENDING_N`) and the pending total size
   (`SYSD_LIMIT_LOG_PENDING_BYTE`); when either limit is reached it drops the log

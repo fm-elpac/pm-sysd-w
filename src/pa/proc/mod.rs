@@ -2,6 +2,8 @@
 
 use std::{path::Path, process::Stdio};
 
+#[cfg(windows)]
+use log::error;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 
 #[cfg(windows)]
@@ -34,7 +36,7 @@ impl NativeProc {
         opts: SpawnOptions,
     ) -> Result<Self, PaError> {
         if argv.is_empty() {
-            return Err(PaError::Process(t!("pa.spawn_empty").to_string()));
+            return Err(PaError::Process(t!("pa.err_spawn_empty").to_string()));
         }
 
         let mut c = Command::new(&argv[0]);
@@ -60,9 +62,9 @@ impl NativeProc {
         // 进程意外被丢弃时一并终止 (避免僵尸进程)
         c.kill_on_drop(true);
 
-        let child = c
-            .spawn()
-            .map_err(|e| PaError::Process(t!("pa.spawn", name = argv[0], err = e).to_string()))?;
+        let child = c.spawn().map_err(|e| {
+            PaError::Process(t!("pa.err_spawn", name = argv[0], err = e).to_string())
+        })?;
         Ok(Self { child })
     }
 
@@ -73,7 +75,7 @@ impl NativeProc {
 
     /// 优雅终止进程.
     ///
-    /// Linux: 发送 SIGTERM. Windows: 暂为空操作 (TODO: 尚未实现).
+    /// Linux: 发送 SIGTERM. Windows: 执行 `taskkill /PID`, 失败只记录日志.
     pub fn term(&mut self) -> Result<(), PaError> {
         #[cfg(target_os = "linux")]
         {
@@ -89,7 +91,15 @@ impl NativeProc {
         }
         #[cfg(windows)]
         {
-            // TODO: Windows 优雅终止暂无安全实现, 暂时为空操作
+            // 进程已退出时无需终止
+            let Some(pid) = self.child.id() else {
+                return Ok(());
+            };
+            // taskkill 可能失败 (例如 console 进程只能强制终止),
+            // 按约定只记录日志并忽略, 不视为错误
+            if let Err(e) = p::taskkill(pid) {
+                error!("{}", t!("pa.err_term", pid = pid, err = e));
+            }
             Ok(())
         }
     }

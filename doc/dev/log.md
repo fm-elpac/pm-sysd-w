@@ -21,6 +21,13 @@
 
 防御性限制见 [limit.md](limit.md).
 
+- logd 配置分为两部分. 不可变配置 `LogdConf0` (`db_log_path`, `db_log_no_index`,
+  `log_file_dir`) 只在启动时使用, 修改后必须重启 pm-sysd-init. 运行时配置
+  `LogdConf` (日志文件大小上限, 数据总大小上限, 清理间隔, 保留时长,
+  日志查询超时) 可在运行时通过 `LogD::set_conf()` 更新并立即生效. daemon-reload
+  加载成功后, UnitD 调用 `LogD::set_conf()` 同步新的运行时配置 (配置未变时为
+  no-op). 查询超时在每条查询开始时读取, 因此正在进行的查询仍使用旧值.
+
 - 对外句柄 `LogD` 可 clone, 只持有消息发送端等轻量数据. `LogSrc`
   写入时等待投递到所属 unit 的 `LogUnit`, 由 `LogUnit` 再用 `try_send`
   转发给日志批发线程 (可能丢弃).
@@ -37,9 +44,17 @@
 - 每个 unit 的 `LogUnit` 还做单 unit 日志限速: 在
   `Service.LogRateLimitIntervalSec` 时间窗口内最多转发
   `Service.LogRateLimitBurst` 条, 超出丢弃并在窗口结束时写一条 `lost` 汇总.
-  任一为 `0` 表示不限速.
+  任一为 `0` 表示不限速. `LogUnit::set_limit()` 可在运行时更新限速参数
+  (参数未变时为 no-op), `LogUnit::exit()` 可命令其退出.
 
-- 每个 unit 的 `LogUnit` 由 `UnitD` 持有, 目前不处理 unit 回收.
+- `LogUnit` 的生命周期: `UnitD` 只持有当前配置中存在的 unit 的 `LogUnit`.
+  daemon-reload 成功后, `UnitD` 对保留的 unit 调用 `set_limit()` 更新限速参数,
+  并把从配置消失的 unit 的 `LogUnit` 通过 `ServiceDM::Reload(ServiceDR)` 交给
+  `ServiceD`.
+
+  `ServiceD` 只保留仍有运行中 service 的 unit 的 `LogUnit`. 对应 service 停止,
+  或发现没有运行中 service 时, `ServiceD` 调用 `LogUnit::exit()` 后丢弃它.
+  `UnitD` 退出前最后一步也会对自己的全部 `LogUnit` 调用 `exit()`.
 
 - 日志批发线程持有一个内部缓冲区, 同时检查待写总条数
   (`SYSD_LIMIT_LOG_PENDING_N`) 与总大小 (`SYSD_LIMIT_LOG_PENDING_BYTE`),

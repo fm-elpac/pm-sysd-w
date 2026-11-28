@@ -157,7 +157,7 @@ impl Env for EnvSys {
     }
 }
 
-/// IPC 收发的单条消息限制 (供 [`pa::ipc`](crate::pa::ipc) 使用)
+/// IPC 收发的单条消息限制 (供 `pa::ipc` 使用)
 #[derive(Debug, Clone, Copy)]
 pub struct IpcLimit {
     /// 单条消息最大长度 (字节)

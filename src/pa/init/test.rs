@@ -2,7 +2,7 @@
 
 use tokio::sync::mpsc;
 
-use super::{self_service_name, spawn_signal_watch};
+use super::{InitReport, init_report, self_service_name, spawn_signal_watch};
 
 #[cfg(not(windows))]
 #[test]
@@ -14,6 +14,12 @@ fn self_service_name_none() {
 #[test]
 fn self_service_name_none_when_not_service() {
     assert_eq!(self_service_name(), None);
+}
+
+#[test]
+fn status_report_smoke() {
+    init_report(InitReport::Running);
+    init_report(InitReport::StopPending);
 }
 
 #[tokio::test]

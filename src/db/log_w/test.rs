@@ -5,7 +5,7 @@ use tokio::sync::oneshot;
 use crate::{
     conf::limit::SysdLimit,
     jsonl::SdResLogI,
-    logd::{BatchIn, LogBatch, LogD, LogdConf},
+    logd::{BatchIn, LogBatch, LogD, LogdConf, LogdConf0},
     test::TempDir,
 };
 
@@ -147,17 +147,22 @@ async fn spawn_writes_and_exit() {
     let dir = TempDir::new("db");
     let path = tmp_db(&dir, "log.db");
     let limit = SysdLimit::default();
-    let conf = LogdConf {
+    let conf0 = LogdConf0 {
         db_log_path: path.clone(),
         db_log_no_index: false,
         log_file_dir: None,
+    };
+    let conf = LogdConf {
         log_file_byte: 100 * 1024 * 1024,
         log_total_byte: 2 * 1024 * 1024 * 1024,
-        log_clean_interval: crate::conf::SYSD_LOG_CLEAN_M_DEFAULT,
-        log_clean_size_interval: crate::conf::SYSD_LOG_CLEAN_SIZE_S_DEFAULT,
-        log_retention: crate::conf::SYSD_LOG_RETENTION_M_DEFAULT,
+        log_clean_interval: crate::conf::DEFAULT_SYSD_LOG_CLEAN_M,
+        log_clean_size_interval: crate::conf::DEFAULT_SYSD_LOG_CLEAN_SIZE_S,
+        log_retention: crate::conf::DEFAULT_SYSD_LOG_RETENTION_M,
+        log_ro_query_timeout: std::time::Duration::from_millis(
+            crate::conf::DEFAULT_SYSD_LOG_RO_QUERY_TIMEOUT_MS,
+        ),
     };
-    let logd = LogD::spawn(&limit, &conf).unwrap();
+    let logd = LogD::spawn(&limit, &conf0, &conf).unwrap();
     let src = logd.src("test").await;
     src.info("hello").await;
     // 先等待投递到日志批发线程, 再由 logd.flush 等待写入线程落盘

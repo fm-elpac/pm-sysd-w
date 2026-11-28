@@ -3,10 +3,11 @@
 use std::time::Duration;
 
 use log::error;
-use tokio::sync::{mpsc, oneshot};
+use serde::Serialize;
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::{
-    conf::limit::SysdLimit,
+    conf::{Conf, limit::SysdLimit},
     db::DbLogW,
     jsonl::{SdReq, SdReqLog, SdRes, SdResErr, SdResLogDataInfo},
     sysd::send_reply,
@@ -19,15 +20,24 @@ use super::super::{
 use super::s::LogSrc;
 use super::unit::{LogUnit, LogUnitSender};
 
-/// logd 模块的日志相关配置 (来自 `sysd::init` 的已加载配置)
+/// logd 模块的不可变配置 (来自 `sysd::init` 的已加载配置)
+///
+/// 此部分配置只在 [`LogD::spawn`] 时使用, 修改后必须重启 pm-sysd-init 才生效.
 #[derive(Debug, Clone)]
-pub struct LogdConf {
+pub struct LogdConf0 {
     /// 日志数据库路径
     pub db_log_path: String,
     /// 日志表是否不创建索引
     pub db_log_no_index: bool,
     /// 日志文件目录 (设置后使用日志文件模式, 不使用日志数据库)
     pub log_file_dir: Option<String>,
+}
+
+/// logd 模块的运行时配置 (来自 `sysd::init` 的已加载配置)
+///
+/// 可通过 [`LogD::set_conf`] 在运行时更新, 更新后立即生效.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LogdConf {
     /// 单个日志文件最大字节数
     pub log_file_byte: u64,
     /// 存储的日志数据总大小上限 (字节)
@@ -38,6 +48,31 @@ pub struct LogdConf {
     pub log_clean_size_interval: Duration,
     /// 日志保留时长
     pub log_retention: Duration,
+    /// 单次日志查询超时 (`Duration::ZERO` 表示不超时)
+    pub log_ro_query_timeout: Duration,
+}
+
+impl From<&Conf> for LogdConf0 {
+    fn from(conf: &Conf) -> Self {
+        Self {
+            db_log_path: conf.db_log_path.clone(),
+            db_log_no_index: conf.db_log_no_index,
+            log_file_dir: conf.log_file_dir.clone(),
+        }
+    }
+}
+
+impl From<&Conf> for LogdConf {
+    fn from(conf: &Conf) -> Self {
+        Self {
+            log_file_byte: conf.log_file_byte,
+            log_total_byte: conf.log_total_byte,
+            log_clean_interval: conf.log_clean_interval,
+            log_clean_size_interval: conf.log_clean_size_interval,
+            log_retention: conf.log_retention,
+            log_ro_query_timeout: conf.log_ro_query_timeout,
+        }
+    }
 }
 
 /// logd 模块的 API 入口 (可 clone)
@@ -51,6 +86,8 @@ pub struct LogD {
     query: LogQuery,
     /// 内部 actor 消息通道 (处理 `SdReq` / exit)
     tx: mpsc::Sender<M>,
+    /// 运行时配置 (watch 发送端, 由 [`Self::set_conf`] 更新)
+    conf: watch::Sender<LogdConf>,
     /// 单条日志最大长度 (超长拆分)
     line_byte: usize,
     /// 丢弃日志警告的最小间隔
@@ -91,25 +128,26 @@ impl LogWriter {
 impl LogD {
     /// 启动 logd 模块: 日志批发线程, 写入线程与内部 actor task.
     ///
+    /// `conf0` 为不可变配置 (决定日志写入方式), `conf` 为运行时配置
+    /// (之后可通过 [`Self::set_conf`] 更新).
+    ///
     /// `sysd::init` 应调用本函数, 而不是自行组装日志设施.
-    pub fn spawn(limit: &SysdLimit, conf: &LogdConf) -> Result<Self, LogdError> {
+    pub fn spawn(limit: &SysdLimit, conf0: &LogdConf0, conf: &LogdConf) -> Result<Self, LogdError> {
         let batch = LogBatch::spawn(limit)?;
+
+        // 运行时配置通过 watch 通道共享: 清理调度与日志文件写入线程各持一个接收端
+        let (conf_tx, conf_rx) = watch::channel(conf.clone());
 
         let null = log_null_enabled();
         let writer = if null {
             LogWriter::Null(LogDebugNullW::spawn(batch.clone())?)
-        } else if let Some(dir) = &conf.log_file_dir {
-            LogWriter::File(LogFileW::spawn(
-                dir,
-                batch.clone(),
-                limit,
-                conf.log_file_byte,
-            )?)
+        } else if let Some(dir) = &conf0.log_file_dir {
+            LogWriter::File(LogFileW::spawn(dir, batch.clone(), limit, conf_rx.clone())?)
         } else {
             LogWriter::Db(
                 DbLogW::spawn(
-                    &conf.db_log_path,
-                    conf.db_log_no_index,
+                    &conf0.db_log_path,
+                    conf0.db_log_no_index,
                     batch.clone(),
                     limit,
                 )
@@ -120,28 +158,21 @@ impl LogD {
         // debug 空日志模式不写日志数据, 无需检查数据大小
         let clean_data = if null {
             None
-        } else if let Some(dir) = &conf.log_file_dir {
+        } else if let Some(dir) = &conf0.log_file_dir {
             Some(LogDataLoc::FileDir(dir.clone()))
         } else {
-            Some(LogDataLoc::Db(conf.db_log_path.clone()))
+            Some(LogDataLoc::Db(conf0.db_log_path.clone()))
         };
 
-        let clean = LogClean::spawn(
-            batch.clone(),
-            conf.log_clean_interval,
-            conf.log_clean_size_interval,
-            conf.log_retention,
-            conf.log_total_byte,
-            clean_data,
-        );
+        let clean = LogClean::spawn(batch.clone(), conf_rx, clean_data);
 
         let di = SdResLogDataInfo {
-            db_log_path: if conf.log_file_dir.is_some() {
+            db_log_path: if conf0.log_file_dir.is_some() {
                 None
             } else {
-                Some(conf.db_log_path.clone())
+                Some(conf0.db_log_path.clone())
             },
-            log_file_dir: conf.log_file_dir.clone(),
+            log_file_dir: conf0.log_file_dir.clone(),
         };
 
         // LogD 自身日志 (unit = None) 的汇集 task
@@ -171,8 +202,9 @@ impl LogD {
         Ok(Self {
             batch,
             unit,
-            query: LogQuery::spawn(di, limit),
+            query: LogQuery::spawn(di, limit, conf.log_ro_query_timeout),
             tx,
+            conf: conf_tx,
             line_byte: limit.log_line_byte,
             warn_interval_min: limit.warn_interval_min,
             channel_capacity_n: limit.channel_capacity_n,
@@ -234,6 +266,26 @@ impl LogD {
         flush_batch(self.batch.clone()).await
     }
 
+    /// 更新运行时配置 (更新后立即生效).
+    ///
+    /// 配置与当前值相同时为 no-op.
+    ///
+    /// 清理调度会按新的间隔重新计时, 日志文件大小上限 / 保留时长 /
+    /// 数据总大小上限在下一次使用时读取新值.
+    ///
+    /// 查询超时会在下一次查询开始时读取新值, 正在进行的查询仍使用旧值.
+    ///
+    /// 不可变配置 (见 [`LogdConf0`]) 不在此更新范围内, 需重启 pm-sysd-init.
+    pub fn set_conf(&self, conf: LogdConf) {
+        if *self.conf.borrow() == conf {
+            return;
+        }
+        // 正在进行的查询已读取旧值, 这里只影响之后的查询
+        self.query.set_timeout(conf.log_ro_query_timeout);
+        // 接收端全部丢弃时 send_replace 只保存最新值, 不会失败
+        self.conf.send_replace(conf);
+    }
+
     /// 创建一个 unit 的日志汇集入口 (由 UnitD 调用并持有), 同时启动其内部 task.
     ///
     /// `rate_limit_interval` / `rate_limit_burst` 任一为 0 表示此 unit 不限速.
@@ -266,12 +318,12 @@ async fn flush_batch(batch: LogBatch) -> Result<(), LogdError> {
     // 用 spawn_blocking 执行阻塞的 send, 避免阻塞 async 线程
     let send_res = tokio::task::spawn_blocking(move || batch.send(BatchIn::Flush(ack_tx)))
         .await
-        .map_err(|e| LogdError::Msg(t!("logd.flush_task", err = e).to_string()))?;
+        .map_err(|e| LogdError::Msg(t!("logd.err_flush_task", err = e).to_string()))?;
 
-    send_res.map_err(|e| LogdError::Msg(t!("logd.flush_send", err = e).to_string()))?;
+    send_res.map_err(|e| LogdError::Msg(t!("logd.err_flush_send", err = e).to_string()))?;
     ack_rx
         .await
-        .map_err(|_| LogdError::Msg(t!("logd.batch_stopped").to_string()))
+        .map_err(|_| LogdError::Msg(t!("logd.err_batch_stopped").to_string()))
 }
 
 /// [`LogD`] 内部 actor: 处理与 logd 相关的 `SdReq` 请求, 持有写入线程等资源
@@ -306,12 +358,12 @@ impl Actor {
             // 之后通过 reply 回复.
             SdReq::Log(SdReqLog::Clean) => {
                 if let Err(e) = self.clean.clean(reply).await {
-                    error!("{}", t!("logd.send_clean", err = e));
+                    error!("{}", t!("logd.err_send_clean", err = e));
                 }
             }
             _ => send_reply(
                 reply,
-                SdRes::Err(SdResErr::M(t!("sysd.unsupported_request").to_string())),
+                SdRes::Err(SdResErr::M(t!("sysd.err_unsupported_request").to_string())),
             ),
         }
     }

@@ -29,7 +29,7 @@ impl Listener {
     /// 绑定 UNIX socket. 路径已存在时失败 (实例唯一性检测).
     pub fn bind(path: &str) -> Result<Self, PuError> {
         let inner = UnixListener::bind(path)
-            .map_err(|e| PuError::Ipc(t!("p_u.bind", path = path, err = e).to_string()))?;
+            .map_err(|e| PuError::Ipc(t!("p_u.err_bind", path = path, err = e).to_string()))?;
         Ok(Self {
             path: PathBuf::from(path),
             inner,
@@ -62,11 +62,11 @@ pub async fn connect(
 ) -> Result<ClientStream, PuError> {
     UnixStream::connect(path).await.map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
-            PuError::NotFound(t!("p_u.connect", path = path, err = e).to_string())
+            PuError::NotFound(t!("p_u.err_connect", path = path, err = e).to_string())
         } else if e.kind() == io::ErrorKind::PermissionDenied {
-            PuError::Permission(t!("p_u.connect", path = path, err = e).to_string())
+            PuError::Permission(t!("p_u.err_connect", path = path, err = e).to_string())
         } else {
-            PuError::Ipc(t!("p_u.connect", path = path, err = e).to_string())
+            PuError::Ipc(t!("p_u.err_connect", path = path, err = e).to_string())
         }
     })
 }

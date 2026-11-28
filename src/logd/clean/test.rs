@@ -10,12 +10,12 @@ use std::{
     time::Duration,
 };
 
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::{
     conf::limit::SysdLimit,
     jsonl::{SdRes, SdResLogClean},
-    logd::{BatchIn, BatchOut, LogBatch, LogClean, LogDataLoc},
+    logd::{BatchIn, BatchOut, LogBatch, LogClean, LogDataLoc, LogdConf},
     test::TempDir,
 };
 
@@ -23,14 +23,19 @@ use super::{data_total_size, retention_before, try_acquire};
 
 /// 启动清理调度, 自动清理间隔设为很大的值, 测试期间不触发.
 fn spawn_clean(batch: LogBatch) -> LogClean {
-    LogClean::spawn(
-        batch,
-        Duration::from_secs(3600),
-        Duration::from_secs(3600),
-        Duration::from_secs(0),
-        u64::MAX,
-        None,
-    )
+    let conf = LogdConf {
+        log_file_byte: u64::MAX,
+        log_total_byte: u64::MAX,
+        log_clean_interval: Duration::from_secs(3600),
+        log_clean_size_interval: Duration::from_secs(3600),
+        log_retention: Duration::ZERO,
+        log_ro_query_timeout: Duration::ZERO,
+    };
+    let (tx, rx) = watch::channel(conf);
+    // 测试期间不更新配置, 发送端由清理 task 持有即可: 这里丢弃,
+    // 清理 task 收到通道关闭后停止等待配置通知.
+    drop(tx);
+    LogClean::spawn(batch, rx, None)
 }
 
 #[tokio::test]

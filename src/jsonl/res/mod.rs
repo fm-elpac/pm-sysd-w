@@ -55,6 +55,18 @@ pub enum SdResErr {
     UnitNotFound(String),
 }
 
+impl SdRes {
+    /// 构造通用错误响应
+    pub fn err(msg: impl Into<String>) -> Self {
+        Self::Err(SdResErr::M(msg.into()))
+    }
+
+    /// 构造 unit 未找到响应
+    pub fn not_found(name: impl Into<String>) -> Self {
+        Self::Err(SdResErr::UnitNotFound(name.into()))
+    }
+}
+
 impl SdResErr {
     /// 把结构化错误转换为面向用户的显示消息.
     ///
@@ -62,7 +74,7 @@ impl SdResErr {
     pub fn msg(&self) -> String {
         match self {
             Self::M(m) => m.clone(),
-            Self::UnitNotFound(name) => t!("jsonl.unit_not_found", name = name).to_string(),
+            Self::UnitNotFound(name) => t!("jsonl.err_unit_not_found", name = name).to_string(),
         }
     }
 }

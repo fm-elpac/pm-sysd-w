@@ -30,7 +30,7 @@ pub mod log;
 /// 成功返回 `Ok(())`. 已指定实例时返回错误消息.
 pub fn set_instance(slot: &mut Option<Instance>, value: Instance) -> Result<(), String> {
     if slot.is_some() {
-        return Err(t!("cli.instance_already_specified").to_string());
+        return Err(t!("cli.err_instance_already_specified").to_string());
     }
     *slot = Some(value);
     Ok(())
@@ -70,7 +70,7 @@ pub fn resolve_instance_with(
             } else if exists(&user.transport()) {
                 Ok(user)
             } else {
-                Err(t!("cli.instance_not_found").to_string())
+                Err(t!("cli.err_instance_not_found").to_string())
             }
         }
     }

@@ -334,20 +334,26 @@ fn unpack_cursor(v: i64) -> (i32, u64) {
 fn resolve_cursor(files: &[(Ulid, PathBuf)], c: &SdLogCursor) -> Result<(usize, u64), LogdError> {
     // 日志文件模式的游标必然带基准文件名, 数据库游标不能用于日志文件
     let Some(base) = c.1.as_deref() else {
-        return Err(LogdError::Msg(t!("logd.invalid_log_cursor").to_string()));
+        return Err(LogdError::Msg(
+            t!("logd.err_invalid_log_cursor").to_string(),
+        ));
     };
     let base_ulid = Ulid::from_string(base)
-        .map_err(|_| LogdError::Msg(t!("logd.invalid_log_cursor").to_string()))?;
+        .map_err(|_| LogdError::Msg(t!("logd.err_invalid_log_cursor").to_string()))?;
     let base_idx = files
         .iter()
         .position(|(u, _)| *u == base_ulid)
-        .ok_or_else(|| LogdError::Msg(t!("logd.cursor_file_missing", name = base).to_string()))?;
+        .ok_or_else(|| {
+            LogdError::Msg(t!("logd.err_cursor_file_missing", name = base).to_string())
+        })?;
 
     // 序号为正表示更旧的文件, 对应的下标更小
     let (seq, offset) = unpack_cursor(c.0);
     let target = base_idx as i64 - seq as i64;
     if target < 0 || target >= files.len() as i64 {
-        return Err(LogdError::Msg(t!("logd.invalid_log_cursor").to_string()));
+        return Err(LogdError::Msg(
+            t!("logd.err_invalid_log_cursor").to_string(),
+        ));
     }
     Ok((target as usize, offset))
 }
@@ -371,8 +377,9 @@ fn read_log_file(
         return Ok(());
     }
 
-    let file = File::open(path)
-        .map_err(|e| LogdError::Io(t!("logd.open", path = path.display(), err = e).to_string()))?;
+    let file = File::open(path).map_err(|e| {
+        LogdError::Io(t!("logd.err_open", path = path.display(), err = e).to_string())
+    })?;
     let mut reader = BufReader::new(file);
     let mut buf: Vec<u8> = Vec::new();
     // 下一行的起始字节偏移
@@ -383,7 +390,7 @@ fn read_log_file(
     loop {
         buf.clear();
         let n = reader.read_until(b'\n', &mut buf).map_err(|e| {
-            LogdError::Io(t!("logd.read", path = path.display(), err = e).to_string())
+            LogdError::Io(t!("logd.err_read", path = path.display(), err = e).to_string())
         })?;
         if n == 0 {
             // 文件结束
@@ -457,8 +464,9 @@ fn read_log_file_rev(
         return Ok(());
     }
 
-    let mut file = File::open(path)
-        .map_err(|e| LogdError::Io(t!("logd.open", path = path.display(), err = e).to_string()))?;
+    let mut file = File::open(path).map_err(|e| {
+        LogdError::Io(t!("logd.err_open", path = path.display(), err = e).to_string())
+    })?;
 
     // 第 1 行是版本标记, 反向读取时会最后读到, 所以先单独检查
     if !check_marker(path, &mut file)? {
@@ -467,7 +475,9 @@ fn read_log_file_rev(
 
     let len = file
         .metadata()
-        .map_err(|e| LogdError::Io(t!("logd.stat", path = path.display(), err = e).to_string()))?
+        .map_err(|e| {
+            LogdError::Io(t!("logd.err_stat", path = path.display(), err = e).to_string())
+        })?
         .len();
     let mut rev = RevLines::new(file, path, len.min(before))?;
 
@@ -485,7 +495,7 @@ fn read_log_file_rev(
             continue;
         }
         let line = std::str::from_utf8(line).map_err(|e| {
-            LogdError::Io(t!("logd.read", path = path.display(), err = e).to_string())
+            LogdError::Io(t!("logd.err_read", path = path.display(), err = e).to_string())
         })?;
 
         match parse_line(line, unit) {
@@ -518,8 +528,9 @@ fn read_log_file_rev(
 
 /// 检查日志文件大小, 超过 4GB 上限时用 `warn!` 提示并返回 `false`
 fn check_file_size(path: &Path) -> Result<bool, LogdError> {
-    let meta = fs::metadata(path)
-        .map_err(|e| LogdError::Io(t!("logd.stat", path = path.display(), err = e).to_string()))?;
+    let meta = fs::metadata(path).map_err(|e| {
+        LogdError::Io(t!("logd.err_stat", path = path.display(), err = e).to_string())
+    })?;
     if meta.len() > LOG_FILE_MAX_BYTE {
         warn!(
             "{}",
@@ -540,9 +551,9 @@ fn check_file_size(path: &Path) -> Result<bool, LogdError> {
 fn check_marker(path: &Path, file: &mut File) -> Result<bool, LogdError> {
     let mut reader = BufReader::new(file);
     let mut buf: Vec<u8> = Vec::new();
-    let n = reader
-        .read_until(b'\n', &mut buf)
-        .map_err(|e| LogdError::Io(t!("logd.read", path = path.display(), err = e).to_string()))?;
+    let n = reader.read_until(b'\n', &mut buf).map_err(|e| {
+        LogdError::Io(t!("logd.err_read", path = path.display(), err = e).to_string())
+    })?;
     if n == 0 {
         warn!("{}", t!("logd.no_version_marker", path = path.display()));
         return Ok(false);
@@ -588,7 +599,7 @@ fn line_str<'a>(buf: &'a [u8], path: &Path) -> Result<&'a str, LogdError> {
         end -= 1;
     }
     std::str::from_utf8(&buf[..end])
-        .map_err(|e| LogdError::Io(t!("logd.read", path = path.display(), err = e).to_string()))
+        .map_err(|e| LogdError::Io(t!("logd.err_read", path = path.display(), err = e).to_string()))
 }
 
 /// 解析一行日志并检查过滤条件.
@@ -729,7 +740,7 @@ impl RevLines {
 
 /// 构造日志文件读取错误
 fn read_err(path: &Path, e: std::io::Error) -> LogdError {
-    LogdError::Io(t!("logd.read", path = path.display(), err = e).to_string())
+    LogdError::Io(t!("logd.err_read", path = path.display(), err = e).to_string())
 }
 
 /// 去掉行尾的回车符 (兼容 `\r\n` 换行)

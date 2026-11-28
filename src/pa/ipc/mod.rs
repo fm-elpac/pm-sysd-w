@@ -91,7 +91,7 @@ impl SysdConn {
                 }
             }
             Err(_) => Err(PaError::Timeout(
-                t!("pa.wait_message_timeout", ms = wait.as_millis()).to_string(),
+                t!("pa.err_wait_message_timeout", ms = wait.as_millis()).to_string(),
             )),
         }
     }
@@ -259,7 +259,7 @@ pub fn choose_transport(
     if !exists(&transport) {
         return Err(PaError::IpcNotFound(
             t!(
-                "pa.instance_not_running",
+                "pa.err_instance_not_running",
                 name = instance.name(),
                 transport = transport
             )
@@ -308,7 +308,7 @@ pub(crate) async fn send_line<W: AsyncWrite + Unpin>(
         Ok(r) => r.map_err(|e| PaError::Io(e.to_string()))?,
         Err(_) => {
             return Err(PaError::Timeout(
-                t!("pa.send_timeout", ms = send_timeout.as_millis()).to_string(),
+                t!("pa.err_send_timeout", ms = send_timeout.as_millis()).to_string(),
             ));
         }
     }
@@ -317,7 +317,7 @@ pub(crate) async fn send_line<W: AsyncWrite + Unpin>(
         Ok(r) => r.map_err(|e| PaError::Io(e.to_string()))?,
         Err(_) => {
             return Err(PaError::Timeout(
-                t!("pa.flush_timeout", ms = send_timeout.as_millis()).to_string(),
+                t!("pa.err_flush_timeout", ms = send_timeout.as_millis()).to_string(),
             ));
         }
     }
@@ -358,7 +358,7 @@ pub(crate) async fn recv_line<R: AsyncBufRead + Unpin>(
                     buf.extend_from_slice(&available[..pos]);
                     if buf.len() > m_byte {
                         return Err(PaError::TooLong(
-                            t!("pa.too_long", bytes = m_byte).to_string(),
+                            t!("pa.err_too_long", bytes = m_byte).to_string(),
                         ));
                     }
                     r.consume(pos + 1);
@@ -370,7 +370,7 @@ pub(crate) async fn recv_line<R: AsyncBufRead + Unpin>(
                     r.consume(n);
                     if buf.len() > m_byte {
                         return Err(PaError::TooLong(
-                            t!("pa.too_long", bytes = m_byte).to_string(),
+                            t!("pa.err_too_long", bytes = m_byte).to_string(),
                         ));
                     }
                 }
@@ -380,13 +380,14 @@ pub(crate) async fn recv_line<R: AsyncBufRead + Unpin>(
         while buf.last() == Some(&b'\r') {
             buf.pop();
         }
-        String::from_utf8(buf).map_err(|e| PaError::Msg(t!("pa.invalid_utf8", err = e).to_string()))
+        String::from_utf8(buf)
+            .map_err(|e| PaError::Msg(t!("pa.err_invalid_utf8", err = e).to_string()))
     };
 
     match timeout(recv_timeout, inner).await {
         Ok(res) => res,
         Err(_) => Err(PaError::Timeout(
-            t!("pa.recv_timeout", ms = recv_timeout.as_millis()).to_string(),
+            t!("pa.err_recv_timeout", ms = recv_timeout.as_millis()).to_string(),
         )),
     }
 }

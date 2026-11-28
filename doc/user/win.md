@@ -6,16 +6,21 @@ pm-sysd-w 主要面向 Windows. 与 Linux (仅测试用) 相比, Windows 上多�
   程序显示黑窗口 (详见 [config.md](config.md)).
 
 - Windows per-user 服务自动启动 (SCM 集成): `install/setup.ps1 install-user`
-  会把 `pm-sysd-init --user` 安装为 per-user 服务, 用户登录时自动启动 (详见
-  [install.md](install.md)).
+  会把 `pm-sysd-init --user` 安装为 per-user 服务, 用户登录时自动启动, 并把
+  恢复动作配置为 "始终重新启动" (详见 [install.md](install.md)).
 
 - 普通用户只读连接 `--system` 实例 (详见 [ctl.md](ctl.md)).
 
 ## 优雅终止
 
-当前 Windows 上尚未实现进程的优雅终止 (`term`, 暂时是空操作). 停止 service 时,
-执行 `ExecStop` 后如果主进程仍未退出, 需要等待 `TimeoutStopSec`
-超时后才会强制终止. 因此对于没有配置 `ExecStop` 的 service, `stop` 会固定等待
+Windows 上进程的优雅终止 (`term`) 通过执行 `taskkill /PID` (不带 `/F`) 实现.
+它只是请求进程自行退出: GUI 程序会收到 `WM_CLOSE`, 但 console
+程序通常无法被这样请求退出. `taskkill` 失败时只输出 error 日志并忽略,
+不会强制终止.
+
+停止 service 时, 执行 `ExecStop` 后如果主进程仍未退出 (例如 `taskkill` 无法终止
+console 程序), 需要等待 `TimeoutStopSec` 超时后才会强制终止. 因此对于没有配置
+`ExecStop` 且无法被 `taskkill` 终止的 service, `stop` 会固定等待
 `TimeoutStopSec` (默认为 90 秒).
 
 如果不想等待, 可以用 `pm-sysd-ctl kill` 直接强制停止 (见 [ctl.md](ctl.md)).

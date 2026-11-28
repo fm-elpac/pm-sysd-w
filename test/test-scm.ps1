@@ -270,6 +270,10 @@ pm_tc = 1
     Check '服务进入 RUNNING' (Wait-ServiceStatus $script:ServiceName 'Running' 30) '服务未运行'
     Check 'pm-sysd-init 上报 running' (Wait-SystemRunning 30) 'is-system-running 未返回 running'
 
+    $serviceReg = "HKLM:\SYSTEM\CurrentControlSet\Services\$script:ServiceName"
+    $preshutdown = Get-ItemProperty -LiteralPath $serviceReg -Name PreshutdownTimeout -ErrorAction SilentlyContinue
+    Check 'SCM preshutdown 超时为 180000 ms' ($null -ne $preshutdown -and $preshutdown.PreshutdownTimeout -eq 180000) 'PreshutdownTimeout 未正确设置'
+
     # --- whoami (服务模式身份) ---
     $w = Invoke-Ctl @('--system', 'whoami', '--json')
     $okWhoami = ($w.Code -eq 0)

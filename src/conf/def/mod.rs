@@ -1,32 +1,154 @@
-//! 配置数据类型 (unit / service / install / win / 加载结果).
+//! 配置数据类型 (unit / service / install / win / 加载结果) 与默认值.
+//!
+//! 所有受支持的配置键名以配置文件中的原始字符串定义,
+//! 默认值使用 `DEFAULT_` 前缀.
 
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+/// unit 名称键名
+pub const UNIT: &str = "Unit";
+
+/// `Unit.Description` 键名
+pub const UNIT_DESCRIPTION: &str = "Unit.Description";
+/// `Unit.Description` 默认值 (空)
+pub const DEFAULT_UNIT_DESCRIPTION: &str = "";
+
+/// `Unit.StartLimitIntervalSec` 键名
+pub const UNIT_START_LIMIT_INTERVAL_SEC: &str = "Unit.StartLimitIntervalSec";
+/// `Unit.StartLimitIntervalSec` 默认值 (10 秒)
+pub const DEFAULT_UNIT_START_LIMIT_INTERVAL_SEC: u32 = 10;
+
+/// `Unit.StartLimitBurst` 键名
+pub const UNIT_START_LIMIT_BURST: &str = "Unit.StartLimitBurst";
+/// `Unit.StartLimitBurst` 默认值 (5 次)
+pub const DEFAULT_UNIT_START_LIMIT_BURST: u32 = 5;
+
+/// `Service.Type` 键名
+pub const SERVICE_TYPE: &str = "Service.Type";
+/// `Service.Type` 默认值 (`simple`)
+pub const DEFAULT_SERVICE_TYPE: ServiceType = ServiceType::Simple;
+
+/// `Service.RemainAfterExit` 键名
+pub const SERVICE_REMAIN_AFTER_EXIT: &str = "Service.RemainAfterExit";
+/// `Service.RemainAfterExit` 默认值 (`false`)
+pub const DEFAULT_SERVICE_REMAIN_AFTER_EXIT: bool = false;
+
+/// `Service.ExecStart` 键名
+pub const SERVICE_EXEC_START: &str = "Service.ExecStart";
+
+/// `Service.ExecStop` 键名
+pub const SERVICE_EXEC_STOP: &str = "Service.ExecStop";
+
+/// `Service.ExecReload` 键名
+pub const SERVICE_EXEC_RELOAD: &str = "Service.ExecReload";
+
+/// `Service.Restart` 键名
+pub const SERVICE_RESTART: &str = "Service.Restart";
+/// `Service.Restart` 默认值 (`no`)
+pub const DEFAULT_SERVICE_RESTART: RestartPolicy = RestartPolicy::No;
+
+/// `Service.RestartSec` 键名
+pub const SERVICE_RESTART_SEC: &str = "Service.RestartSec";
+/// `Service.RestartSec` 默认值 (1 秒)
+pub const DEFAULT_SERVICE_RESTART_SEC: u32 = 1;
+
+/// `Service.TimeoutStartSec` 键名
+pub const SERVICE_TIMEOUT_START_SEC: &str = "Service.TimeoutStartSec";
+/// `Service.TimeoutStartSec` 默认值 (90 秒)
+pub const DEFAULT_SERVICE_TIMEOUT_START_SEC: u32 = 90;
+
+/// `Service.TimeoutStopSec` 键名
+pub const SERVICE_TIMEOUT_STOP_SEC: &str = "Service.TimeoutStopSec";
+/// `Service.TimeoutStopSec` 默认值 (90 秒)
+pub const DEFAULT_SERVICE_TIMEOUT_STOP_SEC: u32 = 90;
+
+/// `Service.WorkingDirectory` 键名
+pub const SERVICE_WORKING_DIRECTORY: &str = "Service.WorkingDirectory";
+
+/// `Service.Environment` 键名
+pub const SERVICE_ENVIRONMENT: &str = "Service.Environment";
+
+/// `Service.LogRateLimitIntervalSec` 键名
+pub const SERVICE_LOG_RATE_LIMIT_INTERVAL_SEC: &str = "Service.LogRateLimitIntervalSec";
+
+/// `Service.LogRateLimitBurst` 键名
+pub const SERVICE_LOG_RATE_LIMIT_BURST: &str = "Service.LogRateLimitBurst";
+
+/// `Install.WantedBy` 键名
+pub const INSTALL_WANTED_BY: &str = "Install.WantedBy";
+
+/// `Win.CreateNoWindow` 键名
+pub const WIN_CREATE_NO_WINDOW: &str = "Win.CreateNoWindow";
+/// `Win.CreateNoWindow` 默认值 (`false`)
+pub const DEFAULT_WIN_CREATE_NO_WINDOW: bool = false;
+
+/// `SYSD_DB` 键名
+pub const SYSD_DB: &str = "SYSD_DB";
+/// `SYSD_DB` 默认值
+pub const DEFAULT_SYSD_DB: &str = "pm_sysd_w_v1.db";
+
+/// `SYSD_DB_LOG` 键名
+pub const SYSD_DB_LOG: &str = "SYSD_DB_LOG";
+/// `SYSD_DB_LOG` 默认值
+pub const DEFAULT_SYSD_DB_LOG: &str = "pm_sysd_w_v1.log.db";
+
+/// `SYSD_DB_LOG_NO_INDEX` 键名
+pub const SYSD_DB_LOG_NO_INDEX: &str = "SYSD_DB_LOG_NO_INDEX";
+/// `SYSD_DB_LOG_NO_INDEX` 默认值 (`false`)
+pub const DEFAULT_SYSD_DB_LOG_NO_INDEX: bool = false;
+
+/// `SYSD_LOG_FILE_DIR` 键名
+pub const SYSD_LOG_FILE_DIR: &str = "SYSD_LOG_FILE_DIR";
+
+/// `SYSD_LOG_FILE_BYTE` 键名
+pub const SYSD_LOG_FILE_BYTE: &str = "SYSD_LOG_FILE_BYTE";
 /// `SYSD_LOG_FILE_BYTE` 默认值 (100 MB)
-pub const SYSD_LOG_FILE_BYTE_DEFAULT: u64 = 100 * 1024 * 1024;
+pub const DEFAULT_SYSD_LOG_FILE_BYTE: u64 = 100 * 1024 * 1024;
 
+/// `SYSD_LOG_CLEAN_M` 键名
+pub const SYSD_LOG_CLEAN_M: &str = "SYSD_LOG_CLEAN_M";
 /// `SYSD_LOG_CLEAN_M` 默认值 (60 分钟)
-pub const SYSD_LOG_CLEAN_M_DEFAULT: Duration = Duration::from_secs(60 * 60);
+pub const DEFAULT_SYSD_LOG_CLEAN_M: Duration = Duration::from_secs(60 * 60);
 
+/// `SYSD_LOG_CLEAN_SIZE_S` 键名
+pub const SYSD_LOG_CLEAN_SIZE_S: &str = "SYSD_LOG_CLEAN_SIZE_S";
 /// `SYSD_LOG_CLEAN_SIZE_S` 默认值 (600 秒, 即 10 分钟)
-pub const SYSD_LOG_CLEAN_SIZE_S_DEFAULT: Duration = Duration::from_secs(600);
+pub const DEFAULT_SYSD_LOG_CLEAN_SIZE_S: Duration = Duration::from_secs(600);
 
+/// `SYSD_LOG_RETENTION_M` 键名
+pub const SYSD_LOG_RETENTION_M: &str = "SYSD_LOG_RETENTION_M";
 /// `SYSD_LOG_RETENTION_M` 默认值 (4320 分钟, 即 72 小时)
-pub const SYSD_LOG_RETENTION_M_DEFAULT: Duration = Duration::from_secs(4320 * 60);
+pub const DEFAULT_SYSD_LOG_RETENTION_M: Duration = Duration::from_secs(4320 * 60);
 
+/// `SYSD_LOG_TOTAL_BYTE` 键名
+pub const SYSD_LOG_TOTAL_BYTE: &str = "SYSD_LOG_TOTAL_BYTE";
 /// `SYSD_LOG_TOTAL_BYTE` 默认值 (2 GB)
-pub const SYSD_LOG_TOTAL_BYTE_DEFAULT: u64 = 2 * 1024 * 1024 * 1024;
+pub const DEFAULT_SYSD_LOG_TOTAL_BYTE: u64 = 2 * 1024 * 1024 * 1024;
 
 /// `SYSD_LOG_TOTAL_BYTE` 最小允许值 (4 MB)
 pub const SYSD_LOG_TOTAL_BYTE_MIN: u64 = 4 * 1024 * 1024;
 
+/// `SYSD_LOG_RATE_LIMIT_INTERVAL_S` 键名
+pub const SYSD_LOG_RATE_LIMIT_INTERVAL_S: &str = "SYSD_LOG_RATE_LIMIT_INTERVAL_S";
 /// `SYSD_LOG_RATE_LIMIT_INTERVAL_S` 默认值 (30 秒)
-pub const SYSD_LOG_RATE_LIMIT_INTERVAL_S_DEFAULT: u32 = 30;
+pub const DEFAULT_SYSD_LOG_RATE_LIMIT_INTERVAL_S: u32 = 30;
 
+/// `SYSD_LOG_RATE_LIMIT_BURST_N` 键名
+pub const SYSD_LOG_RATE_LIMIT_BURST_N: &str = "SYSD_LOG_RATE_LIMIT_BURST_N";
 /// `SYSD_LOG_RATE_LIMIT_BURST_N` 默认值 (10000 条)
-pub const SYSD_LOG_RATE_LIMIT_BURST_N_DEFAULT: u32 = 10000;
+pub const DEFAULT_SYSD_LOG_RATE_LIMIT_BURST_N: u32 = 10000;
+
+/// `SYSD_LOG_RO_QUERY_TIMEOUT_MS` 键名
+pub const SYSD_LOG_RO_QUERY_TIMEOUT_MS: &str = "SYSD_LOG_RO_QUERY_TIMEOUT_MS";
+/// `SYSD_LOG_RO_QUERY_TIMEOUT_MS` 默认值 (10000 毫秒, 即 10 秒)
+pub const DEFAULT_SYSD_LOG_RO_QUERY_TIMEOUT_MS: u64 = 10000;
+
+/// `SYSD_TIMEOUT_STOP_S` 键名
+pub const SYSD_TIMEOUT_STOP_S: &str = "SYSD_TIMEOUT_STOP_S";
+/// `SYSD_TIMEOUT_STOP_S` 默认值 (300 秒)
+pub const DEFAULT_SYSD_TIMEOUT_STOP_S: u32 = 300;
 
 /// 加载配置文件得到的结果
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +181,12 @@ pub struct Conf {
     pub log_rate_limit_interval_sec: u32,
     /// 日志限流次数 (对应 `[env] SYSD_LOG_RATE_LIMIT_BURST_N`)
     pub log_rate_limit_burst: u32,
+    /// 日志查询单次超时 (对应 `[env] SYSD_LOG_RO_QUERY_TIMEOUT_MS`).
+    ///
+    /// `Duration::ZERO` 表示不超时.
+    pub log_ro_query_timeout: Duration,
+    /// 全局退出超时 (对应 `[env] SYSD_TIMEOUT_STOP_S`)
+    pub timeout_stop: Duration,
     /// 加载时产生的警告:
     /// 不支持的 `Unit.` / `Service.` / `Install.` / `Timer.` / `Win.` 前缀 key.
     /// 由调用方通过 `warn!()` 输出并写入日志.

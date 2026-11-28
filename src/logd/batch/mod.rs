@@ -86,7 +86,7 @@ impl LogBatch {
         thread::Builder::new()
             .name("pm-sysd-w-log-batch".to_string())
             .spawn(move || batch_worker(rx, count_limit, byte_limit, warn_interval_min))
-            .map_err(|e| LogdError::Msg(t!("logd.spawn_batch", err = e).to_string()))?;
+            .map_err(|e| LogdError::Msg(t!("logd.err_spawn_batch", err = e).to_string()))?;
 
         Ok(Self { tx })
     }
@@ -156,7 +156,7 @@ fn batch_worker(
 /// 把一批消息通过批发响应通道发给写入线程. 发送失败只记录并忽略, 不退出线程
 fn send_out(resp: mpsc::Sender<Vec<BatchOut>>, out: Vec<BatchOut>) {
     if let Err(e) = resp.send(out) {
-        error!("{}", t!("logd.send_batch_out", err = e));
+        error!("{}", t!("logd.err_send_batch_out", err = e));
     }
 }
 

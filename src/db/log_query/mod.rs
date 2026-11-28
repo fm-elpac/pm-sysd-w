@@ -94,7 +94,9 @@ impl LogQuery {
         self.db.with_tx(|tx| {
             let total: i64 = tx
                 .query_row(&sql, dyn_params(&params).as_slice(), |row| row.get(0))
-                .map_err(|e| DbError::Sqlite(t!("db.log_page", err = e).to_string()))?;
+                .map_err(|e| {
+                    DbError::Sqlite(t!("logd.err_db_op", op = "log_page", err = e).to_string())
+                })?;
             Ok(total as u64)
         })
     }
@@ -113,7 +115,7 @@ impl LogQuery {
             let sql = count_sql(&cond_sql);
             let total: i64 = tx
                 .query_row(&sql, dyn_params(&params).as_slice(), |row| row.get(0))
-                .map_err(|e| DbError::Sqlite(t!("db.log_page", err = e).to_string()))?;
+                .map_err(|e| DbError::Sqlite(t!("logd.err_db_op", op = "log_page", err = e).to_string()))?;
             let total_u = total as u64;
 
             let order = if asc { "ASC" } else { "DESC" };
@@ -175,7 +177,7 @@ impl LogQuery {
             );
             let mut stmt = tx
                 .prepare(&sql)
-                .map_err(|e| DbError::Sqlite(t!("db.log_page", err = e).to_string()))?;
+                .map_err(|e| DbError::Sqlite(t!("logd.err_db_op", op = "log_page", err = e).to_string()))?;
 
             let limit_i64 = effective_limit.min(i64::MAX as u64) as i64;
             let offset_i64 = offset.min(i64::MAX as u64) as i64;
@@ -185,13 +187,13 @@ impl LogQuery {
 
             let rows = stmt
                 .query_map(param_refs.as_slice(), log_from_row)
-                .map_err(|e| DbError::Sqlite(t!("db.log_page", err = e).to_string()))?;
+                .map_err(|e| DbError::Sqlite(t!("logd.err_db_op", op = "log_page", err = e).to_string()))?;
 
             let mut out = Vec::new();
             let mut total_bytes = 0usize;
             let mut size_limited = false;
             for r in rows {
-                let e = r.map_err(|e| DbError::Sqlite(t!("db.log_page", err = e).to_string()))?;
+                let e = r.map_err(|e| DbError::Sqlite(t!("logd.err_db_op", op = "log_page", err = e).to_string()))?;
                 // 至少返回 1 条, 之后按累计内容长度提前停止
                 if !out.is_empty() && total_bytes.saturating_add(e.1.msg.len()) > max_msg_bytes {
                     size_limited = true;

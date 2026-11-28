@@ -6,11 +6,11 @@
 //!
 //! 文件格式为 JSONL (单行 JSON, `\n` 换行):
 //!
-//! - 第 1 行为版本标记, 内容与 [`Hello`](crate::jsonl::Hello) 相同.
-//! - 后续每行为一条日志数据, 内容与 [`SdResLogI`](crate::jsonl::SdResLogI) 相同.
+//! - 第 1 行为版本标记, 内容与 [`Hello`] 相同.
+//! - 后续每行为一条日志数据, 内容与 [`SdResLogI`] 相同.
 //!
 //! [`LogFileW`] 是日志写入线程句柄, 工作方式类似 `db::log_w::DbLogW`,
-//! 通过日志批发线程取货并写入文件. 查询见 [`LogFileQuery`](query::LogFileQuery).
+//! 通过日志批发线程取货并写入文件. 查询见 [`LogFileQuery`].
 
 use std::{
     collections::HashSet,
@@ -24,12 +24,13 @@ use std::{
 
 use chrono::DateTime;
 use log::{debug, error, info};
+use tokio::sync::watch;
 use ulid::{ULID_LEN, Ulid};
 
 use crate::{
     conf::limit::SysdLimit,
     jsonl::{Hello, SdResLogClean, SdResLogI, encode_hello},
-    logd::{BatchIn, BatchOut, LogBatch, LogdError, warn_rate_limited},
+    logd::{BatchIn, BatchOut, LogBatch, LogdConf, LogdError, warn_rate_limited},
 };
 
 mod query;
@@ -50,18 +51,19 @@ impl LogFileW {
     /// 创建日志文件目录, 打开首个 `ULID.log`, 并启动日志文件写入线程.
     ///
     /// `batch` 为日志批发线程句柄, 告诉日志写入线程去哪里取货.
+    /// `conf` 为运行时配置接收端, 每次写入时读取单个日志文件最大字节数.
     pub fn spawn(
         dir: &str,
         batch: LogBatch,
         limit: &SysdLimit,
-        file_byte: u64,
+        conf: watch::Receiver<LogdConf>,
     ) -> Result<Self, LogdError> {
         let dir = PathBuf::from(dir);
         fs::create_dir_all(&dir).map_err(|e| {
-            LogdError::Io(t!("logd.create_dir", path = dir.display(), err = e).to_string())
+            LogdError::Io(t!("logd.err_create_dir", path = dir.display(), err = e).to_string())
         })?;
 
-        let writer = FileWriter::open_new(&dir, limit.log_pending_byte, file_byte)?;
+        let writer = FileWriter::open_new(&dir, limit.log_pending_byte, conf)?;
 
         let (tx, rx) = mpsc::channel::<Vec<BatchOut>>();
         let log_line_byte = limit.log_line_byte;
@@ -73,7 +75,7 @@ impl LogFileW {
             .spawn(move || {
                 log_file_writer(writer, batch, tx_w, rx, log_line_byte, warn_interval_min)
             })
-            .map_err(|e| LogdError::Msg(t!("logd.spawn_writer", err = e).to_string()))?;
+            .map_err(|e| LogdError::Msg(t!("logd.err_spawn_writer", err = e).to_string()))?;
 
         Ok(Self { tx })
     }
@@ -82,7 +84,7 @@ impl LogFileW {
     pub fn exit(&self) -> Result<(), LogdError> {
         self.tx
             .send(vec![BatchOut::Exit])
-            .map_err(|_| LogdError::Msg(t!("logd.writer_stopped").to_string()))
+            .map_err(|_| LogdError::Msg(t!("logd.err_writer_stopped").to_string()))
     }
 }
 
@@ -100,7 +102,7 @@ fn log_file_writer(
 ) {
     // 启动后先请求第一批货
     if let Err(e) = batch.send(BatchIn::Get(tx.clone())) {
-        error!("{}", t!("logd.writer_send_first_get", err = e));
+        error!("{}", t!("logd.err_writer_send_first_get", err = e));
         return;
     }
 
@@ -125,7 +127,7 @@ fn log_file_writer(
 
                     if !valid.is_empty() {
                         if let Err(e) = writer.append_batch(&valid) {
-                            error!("{}", t!("logd.write", err = e));
+                            error!("{}", t!("logd.err_write", err = e));
                         }
                     }
                 }
@@ -142,14 +144,14 @@ fn log_file_writer(
                                 );
                             }
                         }
-                        Err(e) => error!("{}", t!("logd.cleanup_error", err = e)),
+                        Err(e) => error!("{}", t!("logd.err_cleanup_error", err = e)),
                     }
                     // 请求方可能已取消等待, 此时 receiver 已丢弃, 忽略发送失败
                     let _ = cmd.reply.send(result);
                 }
                 BatchOut::Flush(ack) => {
                     if let Err(e) = writer.flush() {
-                        error!("{}", t!("logd.flush", err = e));
+                        error!("{}", t!("logd.err_flush", err = e));
                     }
                     // 请求方可能已取消等待, 此时 receiver 已丢弃, 忽略发送失败
                     let _ = ack.send(());
@@ -165,7 +167,7 @@ fn log_file_writer(
 
         // 处理完成, 请求下一批货
         if let Err(e) = batch.send(BatchIn::Get(tx.clone())) {
-            error!("{}", t!("logd.writer_send_get", err = e));
+            error!("{}", t!("logd.err_writer_send_get", err = e));
             return;
         }
     }
@@ -181,8 +183,8 @@ struct FileWriter {
     name: String,
     /// BufWriter 缓冲容量 (字节), 换新文件时复用
     buf_capacity: usize,
-    /// 单个日志文件最大字节数, 写入将超过时换新文件
-    max_byte: u64,
+    /// 运行时配置 (每次写入时读取单个日志文件最大字节数)
+    conf: watch::Receiver<LogdConf>,
     /// 当前文件已写入字节数 (含版本标记行)
     written: u64,
 }
@@ -191,8 +193,12 @@ impl FileWriter {
     /// 以追加模式创建新的 `ULID.log`, 写入版本标记并 flush.
     ///
     /// `buf_capacity` 为 BufWriter 缓冲容量, 取值同 `SYSD_LIMIT_LOG_PENDING_BYTE`.
-    /// `max_byte` 为单文件最大字节数, 写入将超过时换新文件.
-    fn open_new(dir: &Path, buf_capacity: usize, max_byte: u64) -> Result<Self, LogdError> {
+    /// `conf` 为运行时配置接收端, 单文件最大字节数由它提供.
+    fn open_new(
+        dir: &Path,
+        buf_capacity: usize,
+        conf: watch::Receiver<LogdConf>,
+    ) -> Result<Self, LogdError> {
         let id = Ulid::generate().to_string();
         let name = format!("{}.log", id);
         let path = dir.join(&name);
@@ -202,21 +208,23 @@ impl FileWriter {
             .append(true)
             .open(&path)
             .map_err(|e| {
-                LogdError::Io(t!("logd.open_append", path = path.display(), err = e).to_string())
+                LogdError::Io(
+                    t!("logd.err_open_append", path = path.display(), err = e).to_string(),
+                )
             })?;
         let mut file = BufWriter::with_capacity(buf_capacity, file);
 
         let hello = Hello::new();
         let line = encode_hello(&hello)
-            .map_err(|e| LogdError::Msg(t!("logd.hello_encode", err = e).to_string()))?;
+            .map_err(|e| LogdError::Msg(t!("logd.err_hello_encode", err = e).to_string()))?;
         file.write_all(line.as_bytes()).map_err(|e| {
-            LogdError::Io(t!("logd.write_path", path = path.display(), err = e).to_string())
+            LogdError::Io(t!("logd.err_write_path", path = path.display(), err = e).to_string())
         })?;
         file.write_all(b"\n").map_err(|e| {
-            LogdError::Io(t!("logd.write_path", path = path.display(), err = e).to_string())
+            LogdError::Io(t!("logd.err_write_path", path = path.display(), err = e).to_string())
         })?;
         file.flush().map_err(|e| {
-            LogdError::Io(t!("logd.flush_path", path = path.display(), err = e).to_string())
+            LogdError::Io(t!("logd.err_flush_path", path = path.display(), err = e).to_string())
         })?;
 
         Ok(Self {
@@ -224,26 +232,28 @@ impl FileWriter {
             file,
             name,
             buf_capacity,
-            max_byte,
+            conf,
             written: line.len() as u64 + 1,
         })
     }
 
     /// 批量追加多条日志 (JSONL, `\n` 换行)
     fn append_batch(&mut self, logs: &[SdResLogI]) -> Result<(), LogdError> {
+        // 每批读取一次运行时配置, 配置更新后立即按新上限换新文件
+        let max_byte = self.conf.borrow().log_file_byte;
         for m in logs {
             let line = serde_json::to_string(m)
-                .map_err(|e| LogdError::Msg(t!("logd.encode", err = e).to_string()))?;
+                .map_err(|e| LogdError::Msg(t!("logd.err_encode", err = e).to_string()))?;
             // 本条写入后文件大小将超过上限, 先关闭当前文件并换新文件
             let line_byte = line.len() as u64 + 1;
-            if self.written + line_byte > self.max_byte {
+            if self.written + line_byte > max_byte {
                 self.rotate()?;
             }
             self.file.write_all(line.as_bytes()).map_err(|e| {
-                LogdError::Io(t!("logd.write_path", path = self.name, err = e).to_string())
+                LogdError::Io(t!("logd.err_write_path", path = self.name, err = e).to_string())
             })?;
             self.file.write_all(b"\n").map_err(|e| {
-                LogdError::Io(t!("logd.write_path", path = self.name, err = e).to_string())
+                LogdError::Io(t!("logd.err_write_path", path = self.name, err = e).to_string())
             })?;
             self.written += line_byte;
         }
@@ -253,7 +263,7 @@ impl FileWriter {
     /// flush 当前日志文件
     fn flush(&mut self) -> Result<(), LogdError> {
         self.file.flush().map_err(|e| {
-            LogdError::Io(t!("logd.flush_path", path = self.name, err = e).to_string())
+            LogdError::Io(t!("logd.err_flush_path", path = self.name, err = e).to_string())
         })
     }
 
@@ -262,9 +272,9 @@ impl FileWriter {
     /// 供 clean 命令与单文件达到大小上限时换新使用.
     fn rotate(&mut self) -> Result<(), LogdError> {
         if let Err(e) = self.flush() {
-            error!("{}", t!("logd.rotate_flush", err = e));
+            error!("{}", t!("logd.err_rotate_flush", err = e));
         }
-        let new = Self::open_new(&self.dir, self.buf_capacity, self.max_byte)?;
+        let new = Self::open_new(&self.dir, self.buf_capacity, self.conf.clone())?;
         self.file = new.file;
         self.name = new.name;
         self.written = new.written;
@@ -296,7 +306,7 @@ fn parse_before_ms(before: &str) -> Result<i64, LogdError> {
     DateTime::parse_from_rfc3339(before)
         .map(|dt| dt.timestamp_millis())
         .map_err(|e| {
-            LogdError::Msg(t!("logd.invalid_cleanup_time", time = before, err = e).to_string())
+            LogdError::Msg(t!("logd.err_invalid_cleanup_time", time = before, err = e).to_string())
         })
 }
 
@@ -305,7 +315,7 @@ fn files_total_size(files: &[(Ulid, PathBuf)]) -> Result<u64, LogdError> {
     let mut total = 0u64;
     for (_, path) in files {
         let size = fs::metadata(path).map_err(|e| {
-            LogdError::Io(t!("logd.stat", path = path.display(), err = e).to_string())
+            LogdError::Io(t!("logd.err_stat", path = path.display(), err = e).to_string())
         })?;
         total += size.len();
     }
@@ -376,7 +386,7 @@ fn clean_old_files(
                 continue;
             }
             let size = fs::metadata(path).map_err(|e| {
-                LogdError::Io(t!("logd.stat", path = path.display(), err = e).to_string())
+                LogdError::Io(t!("logd.err_stat", path = path.display(), err = e).to_string())
             })?;
             remove_file(path)?;
             total = total.saturating_sub(size.len());
@@ -389,20 +399,21 @@ fn clean_old_files(
 
 /// 删除单个日志文件, 统一错误处理
 fn remove_file(path: &Path) -> Result<(), LogdError> {
-    fs::remove_file(path)
-        .map_err(|e| LogdError::Io(t!("logd.remove", path = path.display(), err = e).to_string()))
+    fs::remove_file(path).map_err(|e| {
+        LogdError::Io(t!("logd.err_remove", path = path.display(), err = e).to_string())
+    })
 }
 
 /// 列出目录中所有文件名符合 `ULID.log` 的日志文件, 按 ULID 升序排列
 fn list_log_files(dir: &Path) -> Result<Vec<(Ulid, PathBuf)>, LogdError> {
     let mut out = Vec::new();
     let rd = fs::read_dir(dir).map_err(|e| {
-        LogdError::Io(t!("logd.read_dir", path = dir.display(), err = e).to_string())
+        LogdError::Io(t!("logd.err_read_dir", path = dir.display(), err = e).to_string())
     })?;
 
     for entry in rd {
         let entry =
-            entry.map_err(|e| LogdError::Io(t!("logd.read_dir_entry", err = e).to_string()))?;
+            entry.map_err(|e| LogdError::Io(t!("logd.err_read_dir_entry", err = e).to_string()))?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let Some(stem) = name.strip_suffix(".log") else {

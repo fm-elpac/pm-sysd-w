@@ -9,19 +9,25 @@ adds:
 
 - Windows per-user service auto-start (SCM integration):
   `install/setup.ps1 install-user` installs `pm-sysd-init --user` as a per-user
-  service that starts automatically when the user signs in (see
-  [install.md](install.md)).
+  service that starts automatically when the user signs in, and configures its
+  recovery actions as "always restart" (see [install.md](install.md)).
 
 - Read-only connection to a `--system` instance for ordinary users (see
   [ctl.md](ctl.md)).
 
 ## Graceful Termination
 
-Graceful termination of a subprocess (`term`) is not implemented on Windows yet
-(it is currently a no-op). When stopping a service, if the main process is still
-running after `ExecStop`, pm-sysd-w waits until `TimeoutStopSec` expires and
-only then forces termination. So for a service without `ExecStop`, `stop` always
-waits for `TimeoutStopSec` (90 seconds by default).
+On Windows, graceful termination of a subprocess (`term`) is implemented by
+running `taskkill /PID` (without `/F`). It only requests the process to exit:
+GUI programs receive `WM_CLOSE`, but console programs usually cannot be asked to
+exit this way. If `taskkill` fails, pm-sysd-w only logs an error and ignores it;
+it does not force termination.
+
+When stopping a service, if the main process is still running after `ExecStop`
+(for example because `taskkill` cannot terminate a console program), pm-sysd-w
+waits until `TimeoutStopSec` expires and only then forces termination. So for a
+service without `ExecStop` that `taskkill` cannot terminate, `stop` always waits
+for `TimeoutStopSec` (90 seconds by default).
 
 To avoid the wait, use `pm-sysd-ctl kill` to force-stop immediately (see
 [ctl.md](ctl.md)).

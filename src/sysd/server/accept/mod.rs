@@ -46,6 +46,8 @@ pub(super) async fn loop_accept(
     // 外部信号 (SIGTERM / Ctrl+C)
     let (sig_tx, mut sig_rx) = mpsc::channel::<()>(1);
     spawn_signal_watch(sig_tx);
+    // 信号只处理一次. 发送端关闭后必须禁用该分支, 否则 `None` 会反复触发退出
+    let mut signal_open = true;
 
     // 接受连接放在独立任务中: 若直接放在 select 分支里,
     // 分支未被选中时已建立的连接会被取消并丢弃
@@ -57,10 +59,14 @@ pub(super) async fn loop_accept(
     // 连接关闭通知 (供主循环恢复并发计数)
     let (close_tx, mut close_rx) = mpsc::channel::<ConnClose>(limit.channel_capacity_n);
 
+    // 注意: 对应监听器为 None 时不能移动发送端 (不能用 Option::map),
+    // 否则接收端会立即关闭, 主循环会误判接受任务已停止.
+    #[allow(clippy::manual_map)]
     let main_task = match listener {
         Some(l) => Some(tokio::spawn(accept_loop(l, main_tx))),
         None => None,
     };
+    #[allow(clippy::manual_map)]
     let ro_task = match ro_listener {
         Some(l) => Some(tokio::spawn(accept_loop(l, ro_tx))),
         None => None,
@@ -78,7 +84,7 @@ pub(super) async fn loop_accept(
                 match msg {
                     Some(ServerM::SetD(logd, unitd, db, whoami)) => {
                         if let Err(e) = route.set_d(logd, unitd, db, whoami).await {
-                            error!("{}", t!("sysd.route_send_failed", err = e));
+                            error!("{}", t!("sysd.err_route_send_failed", err = e));
                         }
                     }
                     Some(ServerM::SetLimit(l)) => {
@@ -89,16 +95,24 @@ pub(super) async fn loop_accept(
                         break r;
                     }
                     None => {
-                        error!("{}", t!("sysd.server_sender_dropped_before_exit"));
+                        error!("{}", t!("sysd.err_server_sender_dropped_before_exit"));
                         break Err(SysdError::Failed(
-                            t!("sysd.server_sender_dropped").to_string(),
+                            t!("sysd.err_server_sender_dropped").to_string(),
                         ));
                     }
                 }
             }
-            _ = sig_rx.recv() => {
-                if let Err(e) = route.signal_exit().await {
-                    error!("{}", t!("sysd.route_send_failed", err = e));
+            sig = sig_rx.recv(), if signal_open => {
+                match sig {
+                    Some(()) => {
+                        if let Err(e) = route.signal_exit().await {
+                            error!("{}", t!("sysd.err_route_send_failed", err = e));
+                        }
+                    }
+                    None => {
+                        trace!("signal watch stopped");
+                        signal_open = false;
+                    }
                 }
             }
             accepted = main_rx.recv() => {
@@ -107,12 +121,12 @@ pub(super) async fn loop_accept(
                         conn, false, &mut main_conn_n, &mut conn_seq, &route, &limit, &close_tx,
                     ),
                     Some(Err(e)) => {
-                        error!("{}", t!("sysd.accept_error", err = e));
+                        error!("{}", t!("sysd.err_accept_error", err = e));
                     }
                     None => {
-                        error!("{}", t!("sysd.main_accept_stopped"));
+                        error!("{}", t!("sysd.err_accept_stopped", kind = "main"));
                         break Err(SysdError::Failed(
-                            t!("sysd.main_accept_stopped_short").to_string(),
+                            t!("sysd.err_accept_stopped_short", kind = "main").to_string(),
                         ));
                     }
                 }
@@ -123,12 +137,12 @@ pub(super) async fn loop_accept(
                         conn, true, &mut ro_conn_n, &mut conn_seq, &route, &limit, &close_tx,
                     ),
                     Some(Err(e)) => {
-                        error!("{}", t!("sysd.accept_error", err = e));
+                        error!("{}", t!("sysd.err_accept_error", err = e));
                     }
                     None => {
-                        error!("{}", t!("sysd.ro_accept_stopped"));
+                        error!("{}", t!("sysd.err_accept_stopped", kind = "ro"));
                         break Err(SysdError::Failed(
-                            t!("sysd.ro_accept_stopped_short").to_string(),
+                            t!("sysd.err_accept_stopped_short", kind = "ro").to_string(),
                         ));
                     }
                 }
@@ -185,7 +199,7 @@ fn handle_accepted_conn(
         limit.ipc_conn_n
     };
     if *conn_n >= max {
-        error!("{}", t!("sysd.too_many_connections", max = max));
+        error!("{}", t!("sysd.err_too_many_connections", max = max));
         // 被并发限制关闭的连接也占用连接序号
         drop(conn);
         return;

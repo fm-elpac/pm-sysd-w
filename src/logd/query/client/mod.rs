@@ -58,7 +58,9 @@ impl LogData {
             // 非只读连接由 init 返回日志数据位置, 正常情况下至少有一个不为空.
             // 只读管道的查询由 init 启动 `pm-sysd-log --query` 代理完成,
             // 不经过本函数.
-            None => Err(LogdError::Msg(t!("logd.db_path_unavailable").to_string())),
+            None => Err(LogdError::Msg(
+                t!("logd.err_db_path_unavailable").to_string(),
+            )),
         }
     }
 

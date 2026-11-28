@@ -35,7 +35,7 @@ pub use clean::{LogClean, LogDataLoc};
 pub use error::LogdError;
 pub use i::{
     LEVEL_DEBUG, LEVEL_ERROR, LEVEL_INFO, LEVEL_LOST, LEVEL_STDERR, LEVEL_STDOUT, LEVEL_WARN, LogD,
-    LogSrc, LogUnit, LogUnitSender, LogdConf,
+    LogSrc, LogUnit, LogUnitSender, LogdConf, LogdConf0,
 };
 pub use log_file::{LOG_FILE_MAX_BYTE, LogFileQuery, LogFileW, total_size};
 pub use proc::LogProc;

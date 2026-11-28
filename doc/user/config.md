@@ -188,14 +188,16 @@ pm_tc = 1
 | `SYSD_DB`                        | 字符串   | 否   | `pm_sysd_w_v1.db`     | 主数据库路径 (相对路径相对于主配置文件目录)          |
 | `SYSD_DB_LOG`                    | 字符串   | 否   | `pm_sysd_w_v1.log.db` | 日志数据库路径 (相对路径相对于主配置文件目录)        |
 | `SYSD_DB_LOG_NO_INDEX`           | bool     | 否   | `0`                   | 日志表不创建索引, 仅允许 `0` / `1`                   |
-| `SYSD_LOG_FILE_DIR`              | 字符串   | 否   | 未设置                | 日志文件目录, 设置后禁用日志数据库                   |
-| `SYSD_LOG_FILE_BYTE`             | 非负整数 | 否   | `104857600` (100MB)   | 单个日志文件最大大小 (字节), 最大 `4294967296` (4GB) |
+| `SYSD_LOG_RETENTION_M`           | 非负整数 | 否   | `4320` (72 小时)      | 日志保留时长 (分钟)                                  |
 | `SYSD_LOG_TOTAL_BYTE`            | 非负整数 | 否   | `2147483648` (2GB)    | 存储的日志数据总大小 (字节), 最小 `4194304` (4MB)    |
 | `SYSD_LOG_CLEAN_M`               | 非负整数 | 否   | `60` (60 分钟)        | 日志自动清理间隔 (分钟)                              |
 | `SYSD_LOG_CLEAN_SIZE_S`          | 非负整数 | 否   | `600` (10 分钟)       | 日志数据大小检查间隔 (秒)                            |
-| `SYSD_LOG_RETENTION_M`           | 非负整数 | 否   | `4320` (72 小时)      | 日志保留时长 (分钟)                                  |
+| `SYSD_LOG_FILE_DIR`              | 字符串   | 否   | 未设置                | 日志文件目录, 设置后禁用日志数据库                   |
+| `SYSD_LOG_FILE_BYTE`             | 非负整数 | 否   | `104857600` (100MB)   | 单个日志文件最大大小 (字节), 最大 `4294967296` (4GB) |
 | `SYSD_LOG_RATE_LIMIT_INTERVAL_S` | 非负整数 | 否   | `30` (秒)             | 日志限流时间窗口 (秒), `0` 表示不限速                |
 | `SYSD_LOG_RATE_LIMIT_BURST_N`    | 非负整数 | 否   | `10000`               | 日志限流次数, `0` 表示不限速                         |
+| `SYSD_LOG_RO_QUERY_TIMEOUT_MS`   | 非负整数 | 否   | `10000` (10 秒)       | 单次日志查询超时 (毫秒), `0` 表示不超时              |
+| `SYSD_TIMEOUT_STOP_S`            | 非负整数 | 否   | `300` (秒)            | 全局退出超时 (秒)                                    |
 
 - `SYSD_DB` 与 `SYSD_DB_LOG` 仅启动时读取, daemon-reload 不更换.
 
@@ -233,7 +235,25 @@ pm_tc = 1
   在时间窗口内超过次数的日志将被丢弃, 并写入一条 `lost` 汇总日志. 任一为 `0`
   表示不限速.
 
-- 以上配置均仅启动时读取, daemon-reload 不生效.
+- `SYSD_LOG_RO_QUERY_TIMEOUT_MS` 的单位是毫秒, 为 `pm-sysd-log --query`
+  单次查询的超时, `0` 表示不超时. 超时后 pm-sysd-init 终止查询进程,
+  本次查询失败, 下次查询会重新启动查询进程. daemon-reload 后,
+  正在进行的查询仍使用旧值, 之后的查询使用新值.
+
+- `SYSD_TIMEOUT_STOP_S` 的单位是秒, 为全局退出超时. 退出时先请求所有 service
+  优雅停止, 超过此时间仍未停止的 service 会被强制终止 (kill). 单个 unit
+  的停止超时仍由 `Service.TimeoutStopSec` 控制. Windows 服务模式下, 此值的 2
+  倍同时作为 SCM preshutdown 超时.
+
+- 修改以下日志配置后执行 daemon-reload 即可生效, 无需重启 pm-sysd-init:
+  `SYSD_LOG_FILE_BYTE`, `SYSD_LOG_TOTAL_BYTE`, `SYSD_LOG_CLEAN_M`,
+  `SYSD_LOG_CLEAN_SIZE_S`, `SYSD_LOG_RETENTION_M`,
+  `SYSD_LOG_RO_QUERY_TIMEOUT_MS`.
+
+- 其余配置仅启动时读取, daemon-reload 不生效: `SYSD_DB`, `SYSD_DB_LOG`,
+  `SYSD_DB_LOG_NO_INDEX`, `SYSD_LOG_FILE_DIR`, `SYSD_TIMEOUT_STOP_S`.
+  `SYSD_LOG_RATE_LIMIT_INTERVAL_S` 与 `SYSD_LOG_RATE_LIMIT_BURST_N` 在
+  daemon-reload 后仅对之后新建的 unit 生效, 已创建的 unit 仍使用旧值.
 
 - 3 种日志写入模式 (带索引 / 无索引 / 日志文件) 的对比与选择建议, 见 `log.md`.
 

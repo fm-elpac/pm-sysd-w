@@ -173,7 +173,11 @@ async fn run_ro(stream: &mut SysdClient, unit: Option<&str>) -> Result<(), LogEr
                 }
             }
             SdRes::Err(err) => return Err(LogError::Msg(err.msg())),
-            _ => return Err(LogError::Msg(t!("cli.unexpected_response").to_string())),
+            _ => {
+                return Err(LogError::Msg(
+                    t!("cli.err_unexpected_init_response").to_string(),
+                ));
+            }
         }
     }
 
@@ -209,7 +213,9 @@ async fn clean_log(instance: Instance, limit: &SysdClientLimit) -> Result<(), Lo
             Ok(())
         }
         SdRes::Err(err) => Err(LogError::Msg(err.msg())),
-        _ => Err(LogError::Msg(t!("cli.unexpected_response").to_string())),
+        _ => Err(LogError::Msg(
+            t!("cli.err_unexpected_init_response").to_string(),
+        )),
     }
 }
 
@@ -237,7 +243,9 @@ async fn query_log_data(stream: &mut SysdClient) -> Result<LogData, LogError> {
             LogData::from_data_info(&res.di).map_err(|e| LogError::Msg(e.to_string()))
         }
         SdRes::Err(err) => Err(LogError::Msg(err.msg())),
-        _ => Err(LogError::Msg(t!("cli.unexpected_response").to_string())),
+        _ => Err(LogError::Msg(
+            t!("cli.err_unexpected_init_response").to_string(),
+        )),
     }
 }
 
@@ -260,7 +268,7 @@ async fn run_query(limit: &SysdLimit) -> Result<(), LogError> {
         let resp = match req {
             SdReq::SysD(SdReqSysd::Exit) => return Ok(()),
             SdReq::LogRO(cmd) => query_response(&q, &cmd, ipc.m_byte, limit.log_page_n).await,
-            _ => SdRes::Err(SdResErr::M(t!("sysd.unsupported_request").to_string())),
+            _ => SdRes::Err(SdResErr::M(t!("sysd.err_unsupported_request").to_string())),
         };
 
         let out = encode_frame(&resp).map_err(|e| LogError::Msg(e.to_string()))?;
@@ -278,7 +286,9 @@ fn open_query_data() -> Result<LogData, LogError> {
     if let Some(path) = env_nonempty(ENV_LOG_DB_PATH) {
         return Ok(LogData::open_db(&path));
     }
-    Err(LogError::Msg(t!("logd.db_path_unavailable").to_string()))
+    Err(LogError::Msg(
+        t!("logd.err_db_path_unavailable").to_string(),
+    ))
 }
 
 /// 读取非空环境变量

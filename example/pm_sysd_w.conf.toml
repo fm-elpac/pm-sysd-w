@@ -6,18 +6,23 @@ pm_tc = 1
 
 # (可选) pm-sysd-w 自身配置:
 # [env]
+# 主数据库路径
 # SYSD_DB = "pm_sysd_w_v1.db"
+# 日志数据库路径
 # SYSD_DB_LOG = "pm_sysd_w_v1.log.db"
-# SYSD_DB_LOG_NO_INDEX = "1"
-# 日志自动清理间隔 (分钟)
-# SYSD_LOG_CLEAN_M = "60"
-# 日志数据大小检查间隔 (秒), 超过 SYSD_LOG_TOTAL_BYTE 时才触发清理
-# SYSD_LOG_CLEAN_SIZE_S = "600"
 # 日志保留时长 (分钟)
 # SYSD_LOG_RETENTION_M = "4320"
-# 日志限流时间窗口 (秒) 与次数
+# 存储的日志数据总大小 (字节)
+# SYSD_LOG_TOTAL_BYTE = "2147483648"
+# 日志自动清理间隔 (分钟)
+# SYSD_LOG_CLEAN_M = "60"
+# 日志数据大小检查间隔 (秒)
+# SYSD_LOG_CLEAN_SIZE_S = "600"
+# 日志限流时间窗口 (秒) 与条数
 # SYSD_LOG_RATE_LIMIT_INTERVAL_S = "30"
 # SYSD_LOG_RATE_LIMIT_BURST_N = "10000"
+# 全局退出超时 (秒)
+# SYSD_TIMEOUT_STOP_S = "300"
 
 # 一个 unit (service): test-run.service
 [[t.sysd]]

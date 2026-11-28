@@ -8,31 +8,50 @@ use tokio::sync::oneshot;
 use crate::{
     conf::Unit,
     jsonl::SdRes,
-    logd::LogUnitSender,
+    logd::{LogUnit, LogUnitSender},
     sysd::{
         SysdError,
         service_d::ServiceCmdUnit,
-        service_s::{ServiceStatus, ServiceStatusInfo},
+        service_s::{ServiceExitCause, ServiceStatusInfo},
     },
     sysu::{ServiceSta, UnitSta},
 };
+
+/// daemon-reload 成功后 UnitD 发给 ServiceD 的数据.
+///
+/// 携带 daemon-reload 后从配置中消失的 unit 的 [`LogUnit`]. 这些 unit
+/// 可能仍在运行, 其日志仍需继续汇集, 因此由 ServiceD 代为持有, 直到对应
+/// service 停止.
+pub struct ServiceDR {
+    /// 已从配置移除的 unit 名称 -> 日志汇集入口
+    pub units: HashMap<String, LogUnit>,
+}
 
 /// 发给 ServiceD 的外部消息 (pub API).
 ///
 /// 每条消息自带 oneshot 回执, 由调用方构造.
 pub enum ServiceDM {
-    /// 单个 unit 操作, 附带此 unit 的日志写入入口 (由 UnitD 转发时提供),
+    /// 单个 unit 操作, 附带此 unit 的日志入口 (由 UnitD 转发时提供).
+    /// 已从配置移除的 unit 不再由 UnitD 持有 [`LogUnit`], 此时为 `None`.
     /// 回执为 `SdRes`
-    Unit(ServiceCmdUnit, LogUnitSender, oneshot::Sender<SdRes>),
-    /// 批量启动 (default.target), 附带各 unit 的日志写入入口 (由 UnitD 提供),
+    Unit(
+        ServiceCmdUnit,
+        Option<LogUnitSender>,
+        oneshot::Sender<SdRes>,
+    ),
+    /// 批量启动 (default.target), 附带各 unit 的日志入口 (由 UnitD 提供),
     /// 回执为命令结果
     StartMany(
-        Vec<(String, Unit)>,
+        Vec<(String, Box<Unit>)>,
         HashMap<String, LogUnitSender>,
         oneshot::Sender<Result<(), SysdError>>,
     ),
     /// 停止所有 service 并退出, 回执为命令结果
-    Exit(oneshot::Sender<Result<(), SysdError>>),
+    StopAll(oneshot::Sender<Result<(), SysdError>>),
+    /// 强制终止所有 service 并退出, 回执为命令结果
+    KillAll(oneshot::Sender<Result<(), SysdError>>),
+    /// daemon-reload 成功后同步已从配置移除的 unit 的 [`LogUnit`]
+    Reload(ServiceDR),
     /// 查询 active / sub 状态
     QueryState {
         name: String,
@@ -66,9 +85,18 @@ pub enum ServiceDM {
 
 /// ServiceS 发给 ServiceD 的消息 (通过 [`super::ServiceD::send_s`] 投递)
 pub enum MS {
-    /// ServiceS 请求退出, 并上报终止状态. ServiceD 收到后回发
+    /// ServiceS 请求退出, 并上报终止状态与退出原因. ServiceD 收到后回发
     /// [`crate::sysd::service_s::ServiceSM::Exit`].
-    ExitRequest { name: String, status: ServiceStatus },
+    ExitRequest {
+        name: String,
+        status: ServiceStatusInfo,
+        cause: ServiceExitCause,
+    },
+    /// ServiceS 上报最新运行状态. 状态变化时发送, ServiceD 据此维护查询缓存.
+    StatusReport {
+        name: String,
+        status: ServiceStatusInfo,
+    },
 }
 
 /// 发给 actor 的内部消息 (外部消息与 ServiceS 回报共用同一通道)
@@ -84,12 +112,35 @@ pub enum M {
     ),
 }
 
+/// ServiceRestart 发给 ServiceD 的内部更新.
+///
+/// 仅用于更新查询缓存, ServiceD 不据此做任何重启决策.
+#[derive(Debug, Clone, Serialize)]
+pub enum RS {
+    /// 更新自动重启次数
+    RestartCount {
+        /// unit 名称
+        name: String,
+        /// 重启次数
+        count: u32,
+    },
+    /// 更新最近状态缓存
+    LastStatus {
+        /// unit 名称
+        name: String,
+        /// 状态快照
+        status: ServiceStatusInfo,
+    },
+}
+
 impl fmt::Debug for ServiceDM {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unit(cmd, _, _) => f.debug_tuple("Unit").field(cmd).finish(),
             Self::StartMany(services, _, _) => f.debug_tuple("StartMany").field(services).finish(),
-            Self::Exit(_) => f.write_str("Exit"),
+            Self::StopAll(_) => f.write_str("StopAll"),
+            Self::KillAll(_) => f.write_str("KillAll"),
+            Self::Reload(r) => f.debug_tuple("Reload").field(&r.units.keys()).finish(),
             Self::QueryState { name, .. } => {
                 f.debug_struct("QueryState").field("name", name).finish()
             }
@@ -112,10 +163,20 @@ impl fmt::Debug for ServiceDM {
 impl fmt::Debug for MS {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ExitRequest { name, status } => f
+            Self::StatusReport { name, status } => f
+                .debug_struct("StatusReport")
+                .field("name", name)
+                .field("status", status)
+                .finish(),
+            Self::ExitRequest {
+                name,
+                status,
+                cause,
+            } => f
                 .debug_struct("ExitRequest")
                 .field("name", name)
                 .field("status", status)
+                .field("cause", cause)
                 .finish(),
         }
     }
@@ -143,35 +204,42 @@ impl Serialize for ServiceDM {
             Self::StartMany(services, _, _) => {
                 serializer.serialize_newtype_variant("ServiceDM", 1, "StartMany", services)
             }
-            Self::Exit(_) => serializer.serialize_unit_variant("ServiceDM", 2, "Exit"),
+            Self::StopAll(_) => serializer.serialize_unit_variant("ServiceDM", 2, "StopAll"),
+            Self::KillAll(_) => serializer.serialize_unit_variant("ServiceDM", 3, "KillAll"),
+            Self::Reload(r) => {
+                let names: Vec<&String> = r.units.keys().collect();
+                let mut v = serializer.serialize_struct_variant("ServiceDM", 10, "Reload", 1)?;
+                v.serialize_field("units", &names)?;
+                v.end()
+            }
             Self::QueryState { name, .. } => {
-                let mut v = serializer.serialize_struct_variant("ServiceDM", 3, "QueryState", 1)?;
+                let mut v = serializer.serialize_struct_variant("ServiceDM", 4, "QueryState", 1)?;
                 v.serialize_field("name", name)?;
                 v.end()
             }
             Self::QueryStatus { name, .. } => {
                 let mut v =
-                    serializer.serialize_struct_variant("ServiceDM", 4, "QueryStatus", 1)?;
+                    serializer.serialize_struct_variant("ServiceDM", 5, "QueryStatus", 1)?;
                 v.serialize_field("name", name)?;
                 v.end()
             }
             Self::QueryStates { names, .. } => {
                 let mut v =
-                    serializer.serialize_struct_variant("ServiceDM", 5, "QueryStates", 1)?;
+                    serializer.serialize_struct_variant("ServiceDM", 6, "QueryStates", 1)?;
                 v.serialize_field("names", names)?;
                 v.end()
             }
             Self::QueryRunningUnit { name, .. } => {
                 let mut v =
-                    serializer.serialize_struct_variant("ServiceDM", 6, "QueryRunningUnit", 1)?;
+                    serializer.serialize_struct_variant("ServiceDM", 7, "QueryRunningUnit", 1)?;
                 v.serialize_field("name", name)?;
                 v.end()
             }
             Self::QueryRunningUnits { .. } => {
-                serializer.serialize_unit_variant("ServiceDM", 7, "QueryRunningUnits")
+                serializer.serialize_unit_variant("ServiceDM", 8, "QueryRunningUnits")
             }
             Self::QueryPid { pid, .. } => {
-                let mut v = serializer.serialize_struct_variant("ServiceDM", 8, "QueryPid", 1)?;
+                let mut v = serializer.serialize_struct_variant("ServiceDM", 9, "QueryPid", 1)?;
                 v.serialize_field("pid", pid)?;
                 v.end()
             }
@@ -185,8 +253,19 @@ impl Serialize for MS {
         S: Serializer,
     {
         match self {
-            Self::ExitRequest { name, status } => {
-                let mut v = serializer.serialize_struct_variant("MS", 0, "ExitRequest", 2)?;
+            Self::ExitRequest {
+                name,
+                status,
+                cause,
+            } => {
+                let mut v = serializer.serialize_struct_variant("MS", 0, "ExitRequest", 3)?;
+                v.serialize_field("name", name)?;
+                v.serialize_field("status", status)?;
+                v.serialize_field("cause", cause)?;
+                v.end()
+            }
+            Self::StatusReport { name, status } => {
+                let mut v = serializer.serialize_struct_variant("MS", 1, "StatusReport", 2)?;
                 v.serialize_field("name", name)?;
                 v.serialize_field("status", status)?;
                 v.end()

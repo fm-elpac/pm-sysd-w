@@ -71,6 +71,9 @@ powershell -ExecutionPolicy Bypass -File install\setup.ps1 uninstall-user
 4. Installs `pm-sysd-init.exe --user` as a Windows per-user service (started
    automatically when the user signs in).
 
+5. Configures the service recovery actions as "always restart"
+   (`sc.exe failure`).
+
 ---
 
 `uninstall-user` only deletes the per-user service and leaves the
@@ -82,12 +85,49 @@ powershell -ExecutionPolicy Bypass -File install\setup.ps1 uninstall-user
 > (Task Scheduler / Startup folder / Run registry key) are still handled
 > manually by the user.
 
+## SCM Mode Notes
+
+The install script configures the service as "always restart": 1 second after an
+abnormal termination the SCM starts the service again (`sc.exe failure`).
+
+When `pm-sysd-init` runs as a service (SCM mode):
+
+- `pm-sysd-ctl soft-reboot` exits normally (exit code 0) but does not report
+  `SERVICE_STOPPED`. The SCM treats this as an abnormal termination and restarts
+  the service through the recovery action, which effectively implements a soft
+  reboot.
+
+- `pm-sysd-ctl exit` reports `SERVICE_STOPPED` normally, so the service stays
+  stopped and is not restarted (it still starts automatically at the next user
+  sign-in).
+
+- You can also stop the service with `sc.exe stop pm_sysd_w_user` (or
+  `net stop pm_sysd_w_user`, administrator required); the effect is the same as
+  `exit`.
+
+- Windows per-user services use a template (`pm_sysd_w_user`) and create an
+  instance at user sign-in (named like `pm_sysd_w_user_xxxx`). The install
+  script configures the template; an existing instance is not updated, so after
+  installing or changing the configuration you must sign in again (or reboot)
+  for it to take effect.
+
+- When installing the service manually (without the install script), run the
+  following command yourself (administrator required), otherwise `soft-reboot`
+  only makes init exit without being restarted:
+
+  ```powershell
+  sc.exe failure pm_sysd_w_user reset= 0 actions= restart/1000/restart/1000/restart/1000
+  ```
+
 ## Exiting and Restarting the Instance
 
 - `pm-sysd-ctl exit` exits pm-sysd-init normally.
 
 - `pm-sysd-ctl soft-reboot` restarts pm-sysd-init itself and all managed
   services (not a Windows reboot).
+
+- When running as an SCM service, `soft-reboot` is restarted by the SCM while
+  `exit` keeps the service stopped; see `SCM Mode Notes`.
 
 - External signals: `Ctrl+C` on Windows and `SIGTERM` on Linux also trigger a
   graceful exit.

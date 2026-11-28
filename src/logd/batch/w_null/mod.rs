@@ -92,7 +92,7 @@ impl LogDebugNullW {
         thread::Builder::new()
             .name("pm-sysd-w-log-null".to_string())
             .spawn(move || null_writer(batch, tx_w, rx))
-            .map_err(|e| LogdError::Msg(t!("logd.spawn_writer", err = e).to_string()))?;
+            .map_err(|e| LogdError::Msg(t!("logd.err_spawn_writer", err = e).to_string()))?;
 
         Ok(Self { tx })
     }
@@ -101,7 +101,7 @@ impl LogDebugNullW {
     pub fn exit(&self) -> Result<(), LogdError> {
         self.tx
             .send(vec![BatchOut::Exit])
-            .map_err(|_| LogdError::Msg(t!("logd.writer_stopped").to_string()))
+            .map_err(|_| LogdError::Msg(t!("logd.err_writer_stopped").to_string()))
     }
 }
 
@@ -118,7 +118,7 @@ fn null_writer(
 
     // 启动后先请求第一批货
     if let Err(e) = batch.send(BatchIn::Get(tx.clone())) {
-        error!("{}", t!("logd.writer_send_first_get", err = e));
+        error!("{}", t!("logd.err_writer_send_first_get", err = e));
         stats.debug_log();
         return;
     }
@@ -159,7 +159,7 @@ fn null_writer(
 
         // 处理完成, 请求下一批货
         if let Err(e) = batch.send(BatchIn::Get(tx.clone())) {
-            error!("{}", t!("logd.writer_send_get", err = e));
+            error!("{}", t!("logd.err_writer_send_get", err = e));
             stats.debug_log();
             return;
         }

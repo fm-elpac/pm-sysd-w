@@ -11,14 +11,18 @@
 //!
 //! [`LogUnit`] 对应一个内部的 tokio async task, 负责把单个 unit 的日志转发给
 //! 日志批发线程, 并实现单个 unit 日志限速 (超过窗口次数后丢弃并写 `lost` 汇总).
-//! [`LogUnitSender`] 是给 [`LogUnit`] 发消息的薄封装, [`LogSrc`] 是实际生成
-//! `seq` 的写入句柄 (不可 clone).
+//!
+//! [`LogUnit`] 支持运行时更新限速参数 ([`LogUnit::set_limit`]) 与退出
+//! ([`LogUnit::exit`]).
+//!
+//! [`LogUnitSender`] 是给 [`LogUnit`] 发消息的薄封装,
+//! [`LogSrc`] 是实际生成 `seq` 的写入句柄 (不可 clone).
 
 mod d;
 mod s;
 mod unit;
 
-pub use d::{LogD, LogdConf};
+pub use d::{LogD, LogdConf, LogdConf0};
 pub use s::{
     LEVEL_DEBUG, LEVEL_ERROR, LEVEL_INFO, LEVEL_LOST, LEVEL_STDERR, LEVEL_STDOUT, LEVEL_WARN,
     LogSrc,

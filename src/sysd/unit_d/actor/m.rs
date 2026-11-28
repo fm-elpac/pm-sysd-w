@@ -15,7 +15,14 @@ use crate::{
 /// 每条消息自带 oneshot 回执, 由调用方构造.
 pub enum UnitDM {
     /// 处理一条 ctl 请求 (直接复用 jsonl 类型), 回执为 `SdRes`
-    SdReq(SdReq, oneshot::Sender<SdRes>),
+    SdReq {
+        /// 请求内容
+        req: SdReq,
+        /// 由 ServiceRestart 发出的 start 携带启动代号, 其它来源为 None
+        from_restart: Option<u64>,
+        /// 回执
+        reply: oneshot::Sender<SdRes>,
+    },
     /// 启动默认 target, 回执为命令结果
     StartDefaultTarget(oneshot::Sender<Result<(), SysdError>>),
     /// 停止所有 unit, 然后退出本 actor 主循环
@@ -27,7 +34,7 @@ pub enum M {
     /// 外部消息包装
     M(UnitDM),
     /// daemon-reload 加载完成 (携带完整加载结果与原始回执)
-    ReloadOk(ReloadR, oneshot::Sender<SdRes>),
+    ReloadOk(Box<ReloadR>, oneshot::Sender<SdRes>),
     /// daemon-reload 加载失败 (携带错误消息与原始回执)
     ReloadErr(String, oneshot::Sender<SdRes>),
     /// 数据库写入完成 (携带结果, 对应的后续操作, 与原始回执)
@@ -42,7 +49,13 @@ pub enum M {
 impl fmt::Debug for UnitDM {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::SdReq(req, _) => f.debug_tuple("SdReq").field(req).finish(),
+            Self::SdReq {
+                req, from_restart, ..
+            } => f
+                .debug_struct("SdReq")
+                .field("req", req)
+                .field("from_restart", from_restart)
+                .finish(),
             Self::StartDefaultTarget(_) => f.write_str("StartDefaultTarget"),
             Self::Exit(_) => f.write_str("Exit"),
         }
@@ -73,7 +86,9 @@ impl Serialize for UnitDM {
         S: Serializer,
     {
         match self {
-            Self::SdReq(req, _) => serializer.serialize_newtype_variant("UnitDM", 0, "SdReq", req),
+            Self::SdReq { req, .. } => {
+                serializer.serialize_newtype_variant("UnitDM", 0, "SdReq", req)
+            }
             Self::StartDefaultTarget(_) => {
                 serializer.serialize_unit_variant("UnitDM", 1, "StartDefaultTarget")
             }

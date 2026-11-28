@@ -17,12 +17,12 @@ pub use text::TextDecoder;
 
 /// 重启自身 (soft-reboot): `exec` 替换当前进程, 失败时返回错误
 pub fn soft_reboot(args: &[String]) -> Result<(), PuError> {
-    let exe =
-        env::current_exe().map_err(|e| PuError::Msg(t!("p_u.current_exe", err = e).to_string()))?;
+    let exe = env::current_exe()
+        .map_err(|e| PuError::Msg(t!("pa.err_current_exe", err = e).to_string()))?;
     let e = Command::new(&exe).args(args).exec();
 
     Err(PuError::Msg(
-        t!("p_u.soft_reboot_exec", err = e).to_string(),
+        t!("p_u.err_soft_reboot_exec", err = e).to_string(),
     ))
 }
 

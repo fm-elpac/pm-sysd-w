@@ -7,7 +7,7 @@ use tokio::sync::oneshot;
 use crate::jsonl::SdResLogI;
 
 use super::super::{BatchIn, now_iso, warn_rate_limited};
-use super::unit::LogUnitSender;
+use super::unit::{LogUnitSender, M};
 
 /// 日志级别: debug
 pub const LEVEL_DEBUG: &str = "debug";
@@ -91,7 +91,7 @@ impl LogSrc {
     pub async fn flush(&self) {
         let (tx, rx) = oneshot::channel();
         // 先等待投递到 unit 汇集 task, 再等待它处理完之前的日志
-        let sent = match self.sender.tx.send(BatchIn::Flush(tx)).await {
+        let sent = match self.sender.tx.send(M::Batch(BatchIn::Flush(tx))).await {
             Ok(()) => rx.await.is_ok(),
             Err(_) => false,
         };
@@ -111,7 +111,7 @@ impl LogSrc {
     /// 此时丢弃日志并限速警告.
     pub(crate) async fn log(&self, level: &str, msg: &str) {
         let i = self.log_0(level, msg);
-        if self.sender.tx.send(i).await.is_err() {
+        if self.sender.tx.send(M::Batch(i)).await.is_err() {
             warn_rate_limited(
                 "log-write-failed",
                 &t!("logd.drop_log"),

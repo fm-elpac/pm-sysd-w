@@ -10,9 +10,9 @@ use crate::{
     jsonl::{
         SdReq, SdReqLogQuery, SdReqLogQueryFilter, SdReqLogRO, SdReqPagePos, SdReqUnit,
         SdReqUnitList, SdReqUnitOp, SdReqUnitOpRO, SdReqUnitRO, SdReqUnitd, SdReqUnitdRO, SdRes,
-        SdResErr, SdResServiceStatus, SdResUnitS, SdResUnitState, SdResUnitStatus,
+        SdResServiceStatus, SdResUnitS, SdResUnitState, SdResUnitStatus,
     },
-    logd::{LogD, LogdConf},
+    logd::{LogD, LogdConf, LogdConf0},
     sysu::{EnableSta, LoadSta, UnitSta},
     test::TempDir,
 };
@@ -41,6 +41,40 @@ impl Reloader for TestReloader {
     }
 }
 
+/// 构造一个最小 service 配置 (用于纯状态机测试)
+pub fn service_unit(name: &str) -> crate::conf::Unit {
+    use crate::conf::{Install, RestartPolicy, Service, ServiceType, Unit, UnitType, Win};
+
+    Unit {
+        name: name.to_string(),
+        unit_type: UnitType::Service,
+        description: String::new(),
+        start_limit_interval_sec: 0,
+        start_limit_burst: 0,
+        log_rate_limit_interval_sec: 30,
+        log_rate_limit_burst: 10000,
+        service: Service {
+            service_type: ServiceType::Simple,
+            exec_start: vec![vec!["true".to_string()]],
+            exec_stop: Vec::new(),
+            exec_reload: Vec::new(),
+            restart: RestartPolicy::No,
+            restart_sec: 0,
+            timeout_start_sec: 0,
+            timeout_stop_sec: 0,
+            working_directory: None,
+            environment: Vec::new(),
+            remain_after_exit: false,
+        },
+        install: Install {
+            wanted_by: Vec::new(),
+        },
+        win: Win {
+            create_no_window: false,
+        },
+    }
+}
+
 /// 一个立即成功退出 (退出码 0) 的命令 (跨平台)
 pub fn ok_cmd() -> String {
     if cfg!(target_os = "windows") {
@@ -61,8 +95,9 @@ pub fn fail_cmd() -> String {
 
 /// 一个持续运行的命令 (跨平台, 用于保持 service active).
 ///
-/// Windows 上 `term` 是空操作, 停止 service 需要等待进程自然退出. 因此这里
-/// 默认使用约 1 秒的短命令, 避免每次 stop 都等待 60 秒.
+/// Windows 上 `term` 执行 `taskkill /PID` (不带 `/F`), 通常无法让 console
+/// 进程退出, 停止 service 需要等待进程自然退出. 因此这里默认使用约 1 秒的
+/// 短命令, 避免每次 stop 都等待 60 秒.
 /// 需要长时间保持运行的测试请使用 [`run_cmd_long`].
 pub fn run_cmd() -> String {
     if cfg!(target_os = "windows") {
@@ -170,24 +205,18 @@ pub fn make_sysd(text: &str) -> (UnitD, LogD, TempDir) {
     .unwrap();
 
     let limit = SysdLimit::default();
-    let logd_conf = LogdConf {
-        db_log_path: load.conf.db_log_path.clone(),
-        db_log_no_index: load.conf.db_log_no_index,
-        log_file_dir: load.conf.log_file_dir.clone(),
-        log_file_byte: load.conf.log_file_byte,
-        log_total_byte: load.conf.log_total_byte,
-        log_clean_interval: load.conf.log_clean_interval,
-        log_clean_size_interval: load.conf.log_clean_size_interval,
-        log_retention: load.conf.log_retention,
-    };
-    let logd = LogD::spawn(&limit, &logd_conf).unwrap();
+    let logd_conf0 = LogdConf0::from(&load.conf);
+    let logd_conf = LogdConf::from(&load.conf);
+    let logd = LogD::spawn(&limit, &logd_conf0, &logd_conf).unwrap();
 
+    let timeout_stop = load.conf.timeout_stop;
     let unitd = UnitD::spawn(
         db,
         logd.clone(),
         conf_path,
         load,
         Box::new(TestReloader),
+        timeout_stop,
         &limit,
     );
     (unitd, logd, dir)
@@ -196,9 +225,16 @@ pub fn make_sysd(text: &str) -> (UnitD, LogD, TempDir) {
 /// 执行一条 ctl 命令, 返回响应
 pub async fn handle(unitd: &UnitD, cmd: &SdReq) -> SdRes {
     let (tx, rx) = oneshot::channel();
-    unitd.send(UnitDM::SdReq(cmd.clone(), tx)).await.unwrap();
+    unitd
+        .send(UnitDM::SdReq {
+            req: cmd.clone(),
+            from_restart: None,
+            reply: tx,
+        })
+        .await
+        .unwrap();
     rx.await
-        .unwrap_or_else(|_| SdRes::Err(SdResErr::M("unitd stopped".to_string())))
+        .unwrap_or_else(|_| SdRes::err("unitd stopped".to_string()))
 }
 
 /// 启动默认 target, 返回命令结果
@@ -463,7 +499,7 @@ pub async fn wait_stdout_stderr(logd: &LogD, unit: &str, out: &str, err: &str) {
         .unwrap();
         let resp = rx
             .await
-            .unwrap_or_else(|_| SdRes::Err(SdResErr::M("logd stopped".to_string())));
+            .unwrap_or_else(|_| SdRes::err("logd stopped".to_string()));
         let path = match resp {
             SdRes::Logs(res) => res
                 .di

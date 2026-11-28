@@ -109,7 +109,7 @@ fn spawn_reader<R>(
                 Ok(s) => s,
                 // 解码失败 (Windows ACP 模式失败): 换成一条 error 日志
                 Err(_) => {
-                    let msg = t!("logd.utf8_decode_error", level = level).to_string();
+                    let msg = t!("logd.err_utf8_decode_error", level = level).to_string();
                     if !send_log(&tx, LEVEL_ERROR, msg).await {
                         return;
                     }
@@ -132,7 +132,7 @@ fn spawn_reader<R>(
                 }
             }
             Err(_) => {
-                let msg = t!("logd.utf8_decode_error", level = level).to_string();
+                let msg = t!("logd.err_utf8_decode_error", level = level).to_string();
                 // 采集 task 已停止时丢弃错误日志
                 send_log(&tx, LEVEL_ERROR, msg).await;
             }

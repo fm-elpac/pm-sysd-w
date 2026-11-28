@@ -6,7 +6,7 @@
 //! 退出与 soft-reboot 由 server::route 决定, 通过 [`ServerSender`] 通知 Server,
 //! 再从 [`Server::loop_accept`] 返回.
 
-use std::time::Duration;
+use std::{process, time::Duration};
 
 use log::{error, trace, warn};
 use tokio::{
@@ -18,8 +18,8 @@ use crate::{
     conf::limit::SysdLimit,
     db::DbClient,
     jsonl::SdResWhoamiInit,
-    logd::{LogD, LogSrc, LogdConf},
-    pa::{self, Instance},
+    logd::{LogD, LogSrc, LogdConf, LogdConf0},
+    pa::{InitReport, Instance, init_report, self_service_name, set_shutdown_timeout},
     sysu::reached_target,
 };
 
@@ -102,14 +102,14 @@ pub async fn run_with_reloader(
         Some(r) => {
             r.log_src.info(&t!("sysd.exit_log")).await;
             if let Err(e) = r.logd.exit().await {
-                error!("{}", t!("sysd.exit_log_writer", err = e));
+                error!("{}", t!("sysd.err_exit_log_writer", err = e));
             }
             // 退出前 (soft-reboot 重启自身前) 对数据库执行 vacuum
             if let Err(e) = r.db.vacuum().await {
-                error!("{}", t!("sysd.vacuum_database", err = e));
+                error!("{}", t!("sysd.err_vacuum_database", err = e));
             }
         }
-        None => error!("{}", t!("sysd.startup_unavailable")),
+        None => error!("{}", t!("sysd.err_startup_unavailable")),
     }
     trace!("exit {:?}", shutdown);
     Ok(shutdown)
@@ -124,9 +124,17 @@ async fn startup(
     instance: Instance,
     limit: SysdLimit,
 ) {
+    let exit_server = server.clone();
     let result = startup_inner(&conf_path, reloader, server, instance, &limit).await;
+    // 启动任务中的任何错误都必须让 Server 主循环退出. 只把错误发给
+    // startup_rx 时, 主循环仍在 loop_accept 中等待, 会留下永远不会就绪的进程.
+    if let Err(e) = &result {
+        if let Err(e2) = exit_server.exit(Err(e.clone())).await {
+            error!("{}", t!("sysd.err_send_startup_error", err = e2));
+        }
+    }
     if result_tx.send(result).await.is_err() {
-        error!("{}", t!("sysd.send_startup_failed"));
+        error!("{}", t!("sysd.err_send_startup_failed"));
     }
 }
 
@@ -139,34 +147,22 @@ async fn startup_inner(
     limit: &SysdLimit,
 ) -> Result<StartupR, SysdError> {
     // 加载配置与 mask/enable 状态 (首次调用, 数据库由加载线程打开并返回)
-    let (loaded, db) = match reloader.reload(None, conf_path).await {
-        Ok(x) => x,
-        Err(e) => {
-            // 启动失败: 让 Server 主循环返回此错误
-            if let Err(e2) = server.exit(Err(e.clone())).await {
-                error!("{}", t!("sysd.send_startup_error", err = e2));
-            }
-            return Err(e);
-        }
-    };
-    let vacuum_db = db.clone();
+    // 启动失败由 startup 统一通知 Server 主循环退出
+    let (loaded, db) = reloader.reload(None, conf_path).await?;
+
+    let timeout_stop = loaded.conf.timeout_stop;
+    // SCM preshutdown 超时取 2 倍, 给 pm-sysd-init 自身退出留出充足时间
+    set_shutdown_timeout(timeout_stop * 2);
 
     // 配置加载完成, 更新 Server 的限制配置
     if let Err(e) = server.set_limit(limit.clone()).await {
-        error!("{}", t!("sysd.send_limit_failed", err = e));
+        error!("{}", t!("sysd.err_send_limit_failed", err = e));
     }
 
-    let logd_conf = LogdConf {
-        db_log_path: loaded.conf.db_log_path.clone(),
-        db_log_no_index: loaded.conf.db_log_no_index,
-        log_file_dir: loaded.conf.log_file_dir.clone(),
-        log_file_byte: loaded.conf.log_file_byte,
-        log_total_byte: loaded.conf.log_total_byte,
-        log_clean_interval: loaded.conf.log_clean_interval,
-        log_clean_size_interval: loaded.conf.log_clean_size_interval,
-        log_retention: loaded.conf.log_retention,
-    };
-    let logd = LogD::spawn(limit, &logd_conf).map_err(|e| SysdError::Failed(e.to_string()))?;
+    let logd_conf0 = LogdConf0::from(&loaded.conf);
+    let logd_conf = LogdConf::from(&loaded.conf);
+    let logd = LogD::spawn(limit, &logd_conf0, &logd_conf)
+        .map_err(|e| SysdError::Failed(e.to_string()))?;
     // pm-sysd-init 自身日志 (unit = None)
     let log_src = logd.src("init").await;
 
@@ -178,27 +174,27 @@ async fn startup_inner(
     let whoami = SdResWhoamiInit {
         instance_type: instance.type_name().to_string(),
         instance_name: instance.display_name(),
-        pid: std::process::id(),
-        service_name: pa::self_service_name().map(str::to_string),
+        pid: process::id(),
+        service_name: self_service_name().map(str::to_string),
     };
 
-    let route_db = db.clone();
     let unitd = UnitD::spawn(
-        db,
+        db.clone(),
         logd.clone(),
         conf_path.to_string(),
         loaded,
         reloader,
+        timeout_stop,
         limit,
     );
 
     // 从此处开始 LogD / UnitD / ServiceD 均已创建, 但 default.target 尚未完成.
     // 组件交给 server 后由 route 负责转发. 之后启动 default.target 直接发给 UnitD.
     if let Err(e) = server
-        .set_d(logd.clone(), unitd.clone(), route_db, whoami)
+        .set_d(logd.clone(), unitd.clone(), db.clone(), whoami)
         .await
     {
-        error!("{}", t!("sysd.send_d_failed", err = e));
+        error!("{}", t!("sysd.err_send_d_failed", err = e));
     }
 
     // 启动 default.target 可能耗时较长, 不能阻塞启动任务
@@ -206,11 +202,7 @@ async fn startup_inner(
 
     log_src.info(&t!("sysd.start_log")).await;
 
-    Ok(StartupR {
-        db: vacuum_db,
-        logd,
-        log_src,
-    })
+    Ok(StartupR { db, logd, log_src })
 }
 
 /// 启动 default.target 并输出结果 (不阻塞启动任务).
@@ -219,14 +211,24 @@ async fn startup_inner(
 async fn start_default_target(unitd: UnitD) {
     let (tx, rx) = oneshot::channel();
     if unitd.send(UnitDM::StartDefaultTarget(tx)).await.is_err() {
-        error!("{}", t!("sysd.send_start_default_target_unitd"));
+        error!(
+            "{}",
+            t!(
+                "sysd.err_send_stopped",
+                what = "start-default-target",
+                dest = "UnitD"
+            )
+        );
         return;
     }
+
+    init_report(InitReport::Running);
+
     match rx.await {
         // 全链路等待完成后, 才输出到达 default.target
         Ok(Ok(())) => println!("{}", reached_target(TARGET_DEFAULT)),
-        Ok(Err(e)) => error!("{}", t!("sysd.start_target", err = e)),
-        Err(_) => error!("{}", t!("sysd.start_target_stopped")),
+        Ok(Err(e)) => error!("{}", t!("sysd.err_start_target", err = e)),
+        Err(_) => error!("{}", t!("sysd.err_start_target_stopped")),
     }
 }
 
@@ -238,15 +240,15 @@ async fn wait_startup(
     match timeout(startup_wait_timeout, rx.recv()).await {
         Ok(Some(Ok(r))) => Some(r),
         Ok(Some(Err(e))) => {
-            error!("{}", t!("sysd.startup_failed_exit", err = e));
+            error!("{}", t!("sysd.err_startup_failed_exit", err = e));
             None
         }
         Ok(None) => {
-            error!("{}", t!("sysd.startup_stopped"));
+            error!("{}", t!("sysd.err_startup_stopped"));
             None
         }
         Err(_) => {
-            error!("{}", t!("sysd.startup_timeout"));
+            error!("{}", t!("sysd.err_startup_timeout"));
             None
         }
     }

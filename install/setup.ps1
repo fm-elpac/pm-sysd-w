@@ -8,6 +8,11 @@
 # 加入当前用户 PATH, 写入空配置文件,
 # 并把 `pm-sysd-init.exe --user --conf=...` 安装为 per-user 服务.
 #
+# 服务被配置为 "始终重新启动" (SCM 恢复动作):
+# 因此服务模式下的 `pm-sysd-ctl soft-reboot` 会让 init 不上报 SERVICE_STOPPED
+# 直接退出, 随即被 SCM 重新拉起. `pm-sysd-ctl exit` 正常上报 SERVICE_STOPPED,
+# 服务保持停止.
+#
 # uninstall-user 只删除 per-user 服务, 保留 `%LOCALAPPDATA%\pm-sysd-w\` 目录.
 #
 # 安装 / 删除服务需要管理员权限.
@@ -129,19 +134,34 @@ function Install-Service {
 
   if (Service-Exists $Name) {
     Write-Host "服务已存在: $Name (跳过创建)"
-    return
+  } else {
+    $binPath = Join-Path $BinDir 'pm-sysd-init.exe'
+    # sc.exe 的 binPath 值需要把 exe 路径与配置路径用引号包住, 并附加 --user / --conf 参数.
+    $binArg = '"\"' + $binPath + '\" --user --conf=\"' + $ConfPath + '\""'
+    $displayName = 'pm-sysd-w user service'
+    $cmd = 'sc.exe create ' + $Name + ' type= userown start= auto binPath= ' + $binArg + ' DisplayName= "' + $displayName + '"'
+    cmd.exe /c $cmd
+    if ($LASTEXITCODE -ne 0) {
+      throw "sc.exe create 失败, 退出码 $LASTEXITCODE"
+    }
+    Write-Host "已安装 per-user 服务: $Name (用户登录时自动启动 pm-sysd-init.exe --user --conf=...)"
   }
 
-  $binPath = Join-Path $BinDir 'pm-sysd-init.exe'
-  # sc.exe 的 binPath 值需要把 exe 路径与配置路径用引号包住, 并附加 --user / --conf 参数.
-  $binArg = '"\"' + $binPath + '\" --user --conf=\"' + $ConfPath + '\""'
-  $displayName = 'pm-sysd-w user service'
-  $cmd = 'sc.exe create ' + $Name + ' type= userown start= auto binPath= ' + $binArg + ' DisplayName= "' + $displayName + '"'
-  cmd.exe /c $cmd
+  Set-ServiceRecovery $Name
+}
+
+function Set-ServiceRecovery {
+  param([string]$Name)
+
+  # 恢复动作: 每次失败都重新启动, 延迟 1000ms.
+  # reset= 0 表示不重置失败计数, 保证一直使用重新启动动作.
+  # pm-sysd-init 执行 soft-reboot 时不上报 SERVICE_STOPPED 直接退出,
+  # SCM 视为异常终止, 按此恢复动作重新拉起服务.
+  sc.exe failure $Name reset= 0 actions= restart/1000/restart/1000/restart/1000
   if ($LASTEXITCODE -ne 0) {
-    throw "sc.exe create 失败, 退出码 $LASTEXITCODE"
+    throw "sc.exe failure 失败, 退出码 $LASTEXITCODE"
   }
-  Write-Host "已安装 per-user 服务: $Name (用户登录时自动启动 pm-sysd-init.exe --user --conf=...)"
+  Write-Host "已配置服务恢复动作: 始终重新启动 ($Name)"
 }
 
 function Uninstall-Service {
@@ -177,6 +197,8 @@ switch ($Command) {
 
     Write-Host ''
     Write-Host '安装完成. 当前 PowerShell 的 PATH 尚未刷新, 请重新打开终端后再使用 pm-sysd-ctl / pm-sysd-log.'
+    Write-Host '服务已配置为始终重新启动: soft-reboot 会重启服务, exit 正常停止 (也可用 sc.exe stop 停止).'
+    Write-Host '提示: 已存在的 per-user 服务实例需要重新登录 (或重启系统) 后才会应用新的恢复动作.'
   }
   'uninstall-user' {
     Uninstall-Service $script:ServiceName

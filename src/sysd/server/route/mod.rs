@@ -3,7 +3,7 @@
 //! [`Route`] 是可 clone 句柄 (内部仅含 mpsc 发送端). [`Route::spawn`] 启动一个
 //! tokio async task, 此 task 逐条读取 [`RouteM`] 并执行转发逻辑.
 //!
-//! 原 SysD 自身逻辑已合并到此处:
+//! `SdReq::SysD` 类请求由本模块直接处理:
 //!
 //! - 无 pid 的 `whoami` 直接回复 init 自身信息.
 //! - `sqlite-vacuum` 交给独立 task 写入数据库.
@@ -18,8 +18,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     db::DbClient,
-    jsonl::{SdReq, SdReqSysd, SdReqUnitdRO, SdRes, SdResErr, SdResWhoami, SdResWhoamiInit},
+    jsonl::{SdReq, SdReqSysd, SdReqUnitdRO, SdRes, SdResWhoami, SdResWhoamiInit},
     logd::{LogD, LogSrc},
+    pa::{InitReport, init_report},
     sysd::{
         SysdError, TARGET_EXIT, send_reply,
         unit_d::{UnitD, UnitDM},
@@ -77,7 +78,7 @@ impl Route {
         self.tx
             .send(RouteM::SdReq(cmd, ro, reply))
             .await
-            .map_err(|_| SysdError::Failed(t!("sysd.route_stopped").to_string()))
+            .map_err(|_| SysdError::Failed(t!("sysd.err_stopped", name = "route").to_string()))
     }
 
     /// 设置路由依赖的组件 (只等待投递完成)
@@ -91,7 +92,7 @@ impl Route {
         self.tx
             .send(RouteM::Set(logd, unitd, db, whoami))
             .await
-            .map_err(|_| SysdError::Failed(t!("sysd.route_stopped").to_string()))
+            .map_err(|_| SysdError::Failed(t!("sysd.err_stopped", name = "route").to_string()))
     }
 
     /// 请求处理外部退出信号 (只等待投递完成)
@@ -99,7 +100,7 @@ impl Route {
         self.tx
             .send(RouteM::SignalExit)
             .await
-            .map_err(|_| SysdError::Failed(t!("sysd.route_stopped").to_string()))
+            .map_err(|_| SysdError::Failed(t!("sysd.err_stopped", name = "route").to_string()))
     }
 }
 
@@ -119,10 +120,12 @@ struct Actor {
     db: Option<DbClient>,
     /// `whoami` (无 pid) 返回的自身信息
     whoami: Option<SdResWhoamiInit>,
-    /// 路由自身日志写入句柄 (unit = None, 原 SysD 日志)
+    /// 路由自身日志写入句柄 (unit = None)
     log_src: Option<LogSrc>,
     /// 是否已进入退出阶段
     exiting: bool,
+    /// 组件就绪前收到的外部退出信号 (设置组件后补发退出流程)
+    signal_pending: bool,
 }
 
 impl Actor {
@@ -141,6 +144,7 @@ impl Actor {
             whoami: None,
             log_src: None,
             exiting: false,
+            signal_pending: false,
         }
     }
 
@@ -154,6 +158,10 @@ impl Actor {
                     self.unitd = Some(unitd);
                     self.db = Some(db);
                     self.whoami = Some(whoami);
+                    if self.signal_pending {
+                        self.signal_pending = false;
+                        self.signal_exit().await;
+                    }
                 }
                 RouteM::SdReq(cmd, ro, reply) => {
                     self.route_cmd(cmd, ro, reply).await;
@@ -204,84 +212,67 @@ impl Actor {
             }
             // exit
             SdReq::SysD(SdReqSysd::Exit) => {
-                if self.exiting {
-                    send_reply(reply, res_exiting());
-                } else if self.unitd.is_none() {
-                    send_reply(reply, res_not_ready());
-                } else {
-                    self.start_exit(Shutdown::Exit, Some(reply)).await;
-                }
+                self.route_shutdown(Shutdown::Exit, reply).await;
             }
             // soft-reboot
             SdReq::SysD(SdReqSysd::SoftReboot) => {
-                if self.exiting {
-                    send_reply(reply, res_exiting());
-                } else if self.unitd.is_none() {
-                    send_reply(reply, res_not_ready());
-                } else {
-                    self.start_exit(Shutdown::SoftReboot, Some(reply)).await;
-                }
+                self.route_shutdown(Shutdown::SoftReboot, reply).await;
             }
             // LogD 查询: 退出阶段仍原样转发
             SdReq::LogRO(r) => {
-                if self.logd.is_none() {
-                    send_reply(reply, res_not_ready());
-                } else {
-                    self.forward_logd(SdReq::LogRO(r), ro, reply).await;
-                }
+                self.route_logd(SdReq::LogRO(r), ro, false, reply).await;
             }
             // LogD 修改: 退出阶段返回错误
             SdReq::Log(l) => {
-                if self.exiting {
-                    send_reply(reply, res_exiting());
-                } else if self.logd.is_none() {
-                    send_reply(reply, res_not_ready());
-                } else {
-                    self.forward_logd(SdReq::Log(l), ro, reply).await;
-                }
+                self.route_logd(SdReq::Log(l), ro, true, reply).await;
             }
             // UnitD 查询 (含 whoami 按 pid 查询)
             SdReq::UnitdRO(r) => {
-                if self.unitd.is_none() {
-                    send_reply(reply, res_not_ready());
-                } else {
-                    self.forward_unitd(SdReq::UnitdRO(r), reply).await;
-                }
+                self.route_unitd(SdReq::UnitdRO(r), false, reply).await;
             }
             SdReq::UnitRO(r) => {
-                if self.unitd.is_none() {
-                    send_reply(reply, res_not_ready());
-                } else {
-                    self.forward_unitd(SdReq::UnitRO(r), reply).await;
-                }
+                self.route_unitd(SdReq::UnitRO(r), false, reply).await;
             }
             SdReq::Whoami(w) => {
-                if self.unitd.is_none() {
-                    send_reply(reply, res_not_ready());
-                } else {
-                    self.forward_unitd(SdReq::Whoami(w), reply).await;
-                }
+                self.route_unitd(SdReq::Whoami(w), false, reply).await;
             }
             // UnitD 修改: 退出阶段返回错误
             SdReq::UnitD(r) => {
-                if self.exiting {
-                    send_reply(reply, res_exiting());
-                } else if self.unitd.is_none() {
-                    send_reply(reply, res_not_ready());
-                } else {
-                    self.forward_unitd(SdReq::UnitD(r), reply).await;
-                }
+                self.route_unitd(SdReq::UnitD(r), true, reply).await;
             }
             SdReq::Unit(r) => {
-                if self.exiting {
-                    send_reply(reply, res_exiting());
-                } else if self.unitd.is_none() {
-                    send_reply(reply, res_not_ready());
-                } else {
-                    self.forward_unitd(SdReq::Unit(r), reply).await;
-                }
+                self.route_unitd(SdReq::Unit(r), true, reply).await;
             }
         }
+    }
+
+    /// 处理 exit / soft-reboot (退出阶段拒绝, 组件未就绪时返回错误)
+    async fn route_shutdown(&mut self, shutdown: Shutdown, reply: oneshot::Sender<SdRes>) {
+        if self.exiting {
+            send_reply(reply, res_exiting());
+        } else if self.unitd.is_none() {
+            send_reply(reply, res_not_ready());
+        } else {
+            self.start_exit(shutdown, Some(reply)).await;
+        }
+    }
+
+    /// 转发请求给 UnitD, `modify` 为 true 时退出阶段直接拒绝
+    async fn route_unitd(&self, cmd: SdReq, modify: bool, reply: oneshot::Sender<SdRes>) {
+        if modify && self.exiting {
+            send_reply(reply, res_exiting());
+            return;
+        }
+        self.forward_unitd(cmd, reply).await;
+    }
+
+    /// 转发请求给 LogD, `modify` 为 true 时退出阶段直接拒绝
+    async fn route_logd(&self, cmd: SdReq, ro: bool, modify: bool, reply: oneshot::Sender<SdRes>) {
+        if modify && self.exiting {
+            send_reply(reply, res_exiting());
+            return;
+        }
+        self.forward_logd(cmd, ro, reply).await;
     }
 
     /// 把请求转发给 UnitD (透传调用方回执, 只等待投递完成).
@@ -292,10 +283,20 @@ impl Actor {
             send_reply(reply, res_not_ready());
             return;
         };
-        if let Err(e) = unitd.send(UnitDM::SdReq(cmd, reply)).await {
-            error!("{}", t!("sysd.send_request_unitd"));
+        if let Err(e) = unitd
+            .send(UnitDM::SdReq {
+                req: cmd,
+                from_restart: None,
+                reply,
+            })
+            .await
+        {
+            error!(
+                "{}",
+                t!("sysd.err_send_stopped", what = "request", dest = "UnitD")
+            );
             let reply = match e.0 {
-                UnitDM::SdReq(_, reply) => reply,
+                UnitDM::SdReq { reply, .. } => reply,
                 _ => unreachable!("UnitD::send never sends internal events"),
             };
             send_reply(reply, res_unitd_stopped());
@@ -314,7 +315,7 @@ impl Actor {
             return;
         };
         if let Err(e) = logd.send(cmd, ro, self.exiting, reply).await {
-            error!("{}", t!("sysd.send_request_logd", err = e));
+            error!("{}", t!("sysd.err_send_request_logd", err = e));
         }
     }
 
@@ -324,7 +325,8 @@ impl Actor {
             return;
         }
         if self.unitd.is_none() {
-            error!("{}", t!("sysd.exit_signal_not_started"));
+            // 组件尚未就绪: 先记录, 等 Set 完成后补发退出流程
+            self.signal_pending = true;
             return;
         }
         self.start_exit(Shutdown::Exit, None).await;
@@ -356,8 +358,11 @@ impl Actor {
         reply: Option<oneshot::Sender<SdRes>>,
     ) {
         let log_src = self.log_src.as_ref().expect("route components ready");
+        // 退出请求的语义: 只要还能继续退出就返回成功.
+        // 停止 unit 失败只记录日志, 不阻止后续退出.
+        // 只有确认无法继续退出时, 才应向调用方返回失败.
         if let Err(e) = result {
-            log_src.error(&t!("sysd.stop_all_units", err = e)).await;
+            log_src.error(&t!("sysd.err_stop_all_units", err = e)).await;
         } else {
             println!("{}", reached_target(TARGET_EXIT));
         }
@@ -365,7 +370,7 @@ impl Actor {
             send_reply(reply, SdRes::Ok(None));
         }
         if let Err(e) = self.server.exit(Ok(shutdown)).await {
-            error!("{}", t!("sysd.send_exit_to_server", err = e));
+            error!("{}", t!("sysd.err_send_exit_to_server", err = e));
         }
     }
 }
@@ -380,17 +385,32 @@ fn spawn_exit_wait(
     tokio::spawn(async move {
         let (tx, rx) = oneshot::channel();
         if unitd.send(UnitDM::Exit(tx)).await.is_err() {
-            error!("{}", t!("sysd.send_exit_unitd"));
+            error!(
+                "{}",
+                t!("sysd.err_send_stopped", what = "exit", dest = "UnitD")
+            );
+        } else {
+            init_report(InitReport::StopPending);
         }
-        let result = rx
-            .await
-            .unwrap_or_else(|_| Err(SysdError::Failed(t!("sysd.unit_d_stopped").to_string())));
+
+        let result = rx.await.unwrap_or_else(|_| {
+            Err(SysdError::Failed(
+                t!("sysd.err_stopped", name = "UnitD").to_string(),
+            ))
+        });
         if self_tx
             .send(RouteM::ExitDone(result, shutdown, reply))
             .await
             .is_err()
         {
-            error!("{}", t!("sysd.send_exit_units_done"));
+            error!(
+                "{}",
+                t!(
+                    "sysd.err_send_stopped",
+                    what = "exit-units-done",
+                    dest = "route"
+                )
+            );
         }
     });
 }
@@ -400,7 +420,7 @@ fn spawn_vacuum(db: DbClient, reply: oneshot::Sender<SdRes>) {
     tokio::spawn(async move {
         let resp = match db.vacuum().await {
             Ok(()) => SdRes::Ok(None),
-            Err(e) => SdRes::Err(SdResErr::M(e.to_string())),
+            Err(e) => SdRes::err(e.to_string()),
         };
         send_reply(reply, resp);
     });
@@ -408,17 +428,17 @@ fn spawn_vacuum(db: DbClient, reply: oneshot::Sender<SdRes>) {
 
 /// 构造 "尚未就绪" 错误响应
 fn res_not_ready() -> SdRes {
-    SdRes::Err(SdResErr::M(t!("sysd.sysd_not_ready").to_string()))
+    SdRes::err(t!("sysd.err_sysd_not_ready").to_string())
 }
 
 /// 构造 "正在退出" 错误响应
 fn res_exiting() -> SdRes {
-    SdRes::Err(SdResErr::M(t!("sysd.sysd_exiting").to_string()))
+    SdRes::err(t!("sysd.err_exiting", name = "sysd").to_string())
 }
 
 /// 构造 "UnitD 已停止" 错误响应
 fn res_unitd_stopped() -> SdRes {
-    SdRes::Err(SdResErr::M(t!("sysd.unit_d_stopped").to_string()))
+    SdRes::err(t!("sysd.err_stopped", name = "UnitD").to_string())
 }
 
 #[cfg(test)]

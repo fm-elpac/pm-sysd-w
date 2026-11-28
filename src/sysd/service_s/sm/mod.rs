@@ -1,14 +1,20 @@
 //! ServiceS 状态机 (纯计算).
 //!
-//! [`Sm`] 持有单个 service 的全部动态状态与业务逻辑. ServiceS 把 [`super::ServiceSM`]
-//! 消息与内部事件 (进程启动 / 退出 / 定时器到期) 统一喂给状态机,
-//! 再逐条执行状态机返回的 [`SmOutput`] 动作.
+//! [`Sm`] 持有单个 service 一次运行的全部动态状态与业务逻辑. ServiceS 把
+//! [`super::ServiceSM`] 消息与内部事件 (进程启动 / 退出 / 定时器到期)
+//! 统一喂给状态机, 再逐条执行状态机返回的 [`SmOutput`] 动作.
 //!
-//! 状态机不接触 oneshot / 进程 / 日志, 也不暴露状态读取接口, 对外只有 `new()` 与 `t()`.
+//! ServiceS 只负责单次运行: 启动 (`ExecStart`), reload (`ExecReload`), 停止
+//! (`ExecStop` + 终止主进程), 强制终止. restart 命令按特殊 stop 执行 (优先级
+//! 低于 stop), 停止完成后上报 [`ServiceExitCause::Restart`]. 真正的重启
+//! (启动新实例与 `Restart` 策略驱动的自动重启) 由 ServiceRestart 实现.
+//!
+//! 状态机不接触 oneshot / 进程 / 日志. 对外提供 `new()` / `t()` 与只读的
+//! [`Sm::status_info`] (供 actor 比较并上报状态变化).
 //!
 //! ## 阶段 (stage)
 //!
-//! 一个 service 的生命周期由若干阶段组成, 每个阶段可能依次运行多个 subprocess:
+//! 一个 service 的一次运行由若干阶段组成, 每个阶段可能依次运行多个 subprocess:
 //!
 //! - `Start`: 依次启动 `ExecStart` (`start.0`, `start.1`, ..).
 //!   最后一条命令退出后启动阶段结束.
@@ -46,7 +52,7 @@
 //!
 //! 本状态机使用 [`ServiceSta`] 枚举追踪 service 状态. 当前功能集实际使用的状态:
 //!
-//! - `Dead`: 初始状态, 以及停止 / 自然退出 (未自动重启) 后的终态.
+//! - `Dead`: 初始状态, 以及停止 / 自然成功退出后的终态.
 //!
 //! - `Start`: 启动阶段. 对 `Type=oneshot` 同时也是 ExecStart 进程的运行阶段
 //!   (systemd 的 oneshot 没有独立的 `Running` 状态).
@@ -54,7 +60,7 @@
 //! - `Running`: `Type=simple` 的主进程运行阶段.
 //!
 //! - `Exited`: `RemainAfterExit=yes` 且进程成功退出后的 active 状态.
-//!   此时不会被自动重启 (单元仍然 active).
+//!   此时 ServiceS 常驻, 单元仍然 active.
 //!
 //! - `Reload`: 正在执行 `ExecReload`.
 //!
@@ -62,21 +68,19 @@
 //!
 //! - `StopSigterm`: 正在终止主进程 (先优雅, 超时后强制).
 //!
-//! - `Failed`: 启动失败 / 进程异常退出且未自动重启的失败状态.
+//! - `Failed`: 启动失败 / 进程异常退出 / 停止失败的失败状态.
 //!
-//! - `AutoRestartQueued`: 已决定自动重启, 等待 `RestartSec` 定时器.
+//! 进入终态 `Dead` / `Failed` 后, 状态机输出 [`SmOutput::RequestExit`]
+//! 并带上退出原因, 由 ServiceRestart 决定是否自动重启.
 
-use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    time::{Duration, Instant},
-};
+use std::collections::{HashMap, HashSet};
 
 use log::trace;
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 
 use crate::{
-    conf::{RestartPolicy, ServiceType, Unit},
-    logd::{instant_iso, now_millis},
+    conf::{ServiceType, Unit},
+    logd::now_millis,
     sysd::{SysdError, service_d::ServiceOp},
     sysu::{ServiceSta, UnitSta},
 };
@@ -85,12 +89,12 @@ use super::proc::{SpawnSpec, SubProcInfo, SubProcKind, SubProcMI, SubProcMO, Sub
 
 mod io;
 
-pub use io::{ServiceStatus, ServiceStatusInfo, SmInput, SmOutput, TimerKind};
+pub use io::{ServiceExitCause, ServiceStatusInfo, SmInput, SmOutput, TimerKind};
 
 /// ServiceS 状态机 (所有动态状态都封装在这里, 由 ServiceS 单线程访问).
 ///
-/// 对外只有 [`Sm::new`] 与 [`Sm::t`] 两个方法.
-/// 状态读取通过 `SmInput` 查询事件与对应的 `SmOutput` 响应动作完成.
+/// 对外有 [`Sm::new`] / [`Sm::t`] 与只读的 [`Sm::status_info`].
+/// 查询请求通过 `SmInput` 查询事件与对应的 `SmOutput` 响应动作完成.
 #[derive(Debug, Clone, Serialize)]
 pub struct Sm {
     /// service 配置快照 (整个生命周期保持不变)
@@ -109,21 +113,16 @@ pub struct Sm {
     spawning: Option<SubProcName>,
     /// 已中断 / 不再关心的 subprocess (其退出 / 启动失败事件直接忽略)
     ignored: HashSet<SubProcName>,
-    /// 自动重启次数
-    restart_count: u32,
-    /// 是否已安排定时重启
-    restart_scheduled: bool,
     /// 最后一次退出状态码
     exit_status: Option<i32>,
     /// 当前状态进入时间 (Unix 毫秒时间戳). 初始 `Dead` 状态无时间.
     state_since: Option<i64>,
+    /// 下一个定时器代数
+    next_timer_generation: u64,
     /// 启动阶段是否已成功完成 (决定停止时是否执行 ExecStop)
     start_completed: bool,
     /// 是否已输出 `RequestExit` (之后拒绝一切有副作用的命令)
     exiting: bool,
-    /// 启动尝试时间戳 (用于 StartLimitIntervalSec / StartLimitBurst)
-    #[serde(serialize_with = "serialize_instants")]
-    start_attempts: VecDeque<Instant>,
 }
 
 /// 当前正在执行的命令
@@ -133,7 +132,7 @@ enum Op {
     Start,
     /// reload
     Reload,
-    /// 重启 (停止 + 启动)
+    /// 重启的停止部分
     Restart,
     /// 停止
     Stop,
@@ -169,8 +168,8 @@ impl Op {
 struct ExecSeq {
     /// 下一条待执行的命令下标
     next: usize,
-    /// 阶段超时定时器是否已安排
-    timer: bool,
+    /// 阶段超时定时器代数 (`None` 表示未安排)
+    timer: Option<u64>,
     /// 阶段超时是否已触发 (等待被终止的进程退出)
     timeout_hit: bool,
 }
@@ -180,7 +179,7 @@ impl ExecSeq {
     fn new() -> Self {
         Self {
             next: 0,
-            timer: false,
+            timer: None,
             timeout_hit: false,
         }
     }
@@ -228,17 +227,10 @@ enum StopStep {
 enum StopReason {
     /// 停止 / kill 命令触发
     Command,
-    /// restart 命令的停止部分 (完成后重新启动)
+    /// restart 命令的停止部分 (完成后上报 restart 退出原因)
     Restart,
     /// 进程自然退出触发 (携带是否成功退出)
     Natural(bool),
-}
-
-impl StopReason {
-    /// 是否由显式停止 / kill 命令触发
-    fn requested(self) -> bool {
-        !matches!(self, Self::Natural(_))
-    }
 }
 
 /// reload 阶段状态
@@ -271,13 +263,11 @@ impl Sm {
             op: None,
             spawning: None,
             ignored: HashSet::new(),
-            restart_count: 0,
-            restart_scheduled: false,
             exit_status: None,
             state_since: None,
+            next_timer_generation: 0,
             start_completed: false,
             exiting: false,
-            start_attempts: VecDeque::new(),
         }
     }
 
@@ -307,13 +297,13 @@ impl Sm {
         match input {
             SmInput::Cmd(op) => self.handle_cmd(op),
             SmInput::QueryState => vec![SmOutput::ReplyState(self.active_sub())],
-            SmInput::QueryStatus => vec![SmOutput::ReplyStatus(self.query_status())],
+            SmInput::QueryStatus => vec![SmOutput::ReplyStatus(self.status_info())],
             SmInput::SubProc(mo) => self.handle_subproc(mo),
             SmInput::SubProcSpawnFailed { name, err } => self.handle_spawn_failed(name, err),
-            SmInput::Timer(kind) => match kind {
-                TimerKind::Restart => self.handle_restart_timer(),
-                TimerKind::Start => self.handle_start_timeout(),
-                TimerKind::Stop => self.handle_stop_timeout(),
+            SmInput::SubProcControlFailed { name, err } => self.handle_control_failed(name, err),
+            SmInput::Timer { kind, generation } => match kind {
+                TimerKind::Start => self.handle_start_timeout(generation),
+                TimerKind::Stop => self.handle_stop_timeout(generation),
             },
         }
     }
@@ -393,31 +383,37 @@ impl Sm {
         }
     }
 
+    /// 分配一个新的定时器代数
+    fn new_timer_generation(&mut self) -> u64 {
+        let generation = self.next_timer_generation;
+        self.next_timer_generation += 1;
+        generation
+    }
+
     /// 安排启动 / reload 阶段超时定时器
     fn schedule_stage_timer(&mut self, actions: &mut Vec<SmOutput>) {
+        let generation = self.new_timer_generation();
         match &mut self.stage {
-            Stage::Start(s) => s.timer = true,
-            Stage::Reload(r) => r.exec.timer = true,
-            _ => {}
+            Stage::Start(s) => s.timer = Some(generation),
+            Stage::Reload(r) => r.exec.timer = Some(generation),
+            _ => unreachable!("stage timer scheduled outside start / reload"),
         }
         actions.push(SmOutput::ScheduleTimer {
             kind: TimerKind::Start,
             secs: self.conf.service.timeout_start_sec,
+            generation,
         });
     }
 
     /// 取消启动 / reload 阶段超时定时器 (若已安排)
     fn cancel_stage_timer(&mut self, actions: &mut Vec<SmOutput>) {
-        match &mut self.stage {
-            Stage::Start(s) if s.timer => {
-                s.timer = false;
-                actions.push(SmOutput::CancelTimer(TimerKind::Start));
-            }
-            Stage::Reload(r) if r.exec.timer => {
-                r.exec.timer = false;
-                actions.push(SmOutput::CancelTimer(TimerKind::Start));
-            }
-            _ => {}
+        let cancelled = match &mut self.stage {
+            Stage::Start(s) => s.timer.take().is_some(),
+            Stage::Reload(r) => r.exec.timer.take().is_some(),
+            _ => false,
+        };
+        if cancelled {
+            actions.push(SmOutput::CancelTimer(TimerKind::Start));
         }
     }
 
@@ -440,11 +436,6 @@ impl Sm {
             .get(main)
             .filter(|info| info.running())
             .and_then(|info| info.pid)
-    }
-
-    /// 是否有显式停止 / kill 请求 (停止后不再自动重启)
-    fn stop_requested(&self) -> bool {
-        self.stage_stop().is_some_and(|s| s.reason.requested())
     }
 
     /// 自然退出触发的停止阶段是否正在进行
@@ -512,12 +503,8 @@ impl Sm {
         // 停止类命令视为已完成 (对应 systemd 对 inactive unit 的 stop 直接成功).
         if self.exiting {
             return match op {
-                ServiceOp::Stop
-                | ServiceOp::Kill
-                | ServiceOp::ResetFailed
-                | ServiceOp::TryRestart
-                | ServiceOp::TryReloadOrRestart => vec![SmOutput::ReplyCmd(Ok(()))],
-                _ => vec![res_err(t!("sysd.service_exiting").to_string())],
+                ServiceOp::Stop | ServiceOp::Kill => vec![SmOutput::ReplyCmd(Ok(()))],
+                _ => vec![res_err(t!("sysd.err_service_exiting").to_string())],
             };
         }
 
@@ -527,58 +514,24 @@ impl Sm {
             return match op {
                 ServiceOp::Stop => self.adopt_stop(StopMode::Stop),
                 ServiceOp::Kill => self.adopt_stop(StopMode::Kill),
-                ServiceOp::TryRestart | ServiceOp::TryReloadOrRestart => {
-                    vec![SmOutput::ReplyCmd(Ok(()))]
-                }
-                ServiceOp::ResetFailed => {
-                    self.reset_failed();
-                    vec![SmOutput::ReplyCmd(Ok(()))]
-                }
-                _ => vec![res_err(t!("sysd.service_stopping").to_string())],
+                ServiceOp::Restart => self.adopt_restart(),
+                _ => vec![res_err(t!("sysd.err_service_stopping").to_string())],
             };
         }
 
         match op {
             ServiceOp::Start => self.request(Op::Start),
+            ServiceOp::Restart => self.request(Op::Restart),
             ServiceOp::Stop => self.request(Op::Stop),
             ServiceOp::Kill => self.request(Op::Kill),
-            ServiceOp::Restart => self.request(Op::Restart),
-            ServiceOp::TryRestart => {
-                if self.service_active() {
-                    self.request(Op::Restart)
-                } else {
-                    vec![SmOutput::ReplyCmd(Ok(()))]
-                }
-            }
             ServiceOp::Reload => {
                 if self.conf.service.exec_reload.is_empty() {
                     return vec![res_err(
-                        t!("sysd.no_execreload", name = self.conf.name).to_string(),
+                        t!("sysd.err_no_execreload", name = self.conf.name).to_string(),
                     )];
                 }
                 self.request(Op::Reload)
             }
-            ServiceOp::ReloadOrRestart => self.reload_or_restart(),
-            ServiceOp::TryReloadOrRestart => {
-                if self.service_active() {
-                    self.reload_or_restart()
-                } else {
-                    vec![SmOutput::ReplyCmd(Ok(()))]
-                }
-            }
-            ServiceOp::ResetFailed => {
-                self.reset_failed();
-                vec![SmOutput::ReplyCmd(Ok(()))]
-            }
-        }
-    }
-
-    /// reload 命令 (没有 `ExecReload` 时用 restart 代替)
-    fn reload_or_restart(&mut self) -> Vec<SmOutput> {
-        if self.conf.service.exec_reload.is_empty() {
-            self.request(Op::Restart)
-        } else {
-            self.request(Op::Reload)
         }
     }
 
@@ -591,23 +544,28 @@ impl Sm {
         // 重复命令或低优先级命令: 立即拒绝
         if new.priority() <= cur.priority() {
             return vec![res_err(
-                t!("sysd.service_op_busy", cur = cur.name(), new = new.name()).to_string(),
+                t!(
+                    "sysd.err_service_op_busy",
+                    cur = cur.name(),
+                    new = new.name()
+                )
+                .to_string(),
             )];
         }
 
-        // 启动阶段中的 start / reload / restart: 中断当前阶段, 再执行新命令
-        if matches!(cur, Op::Start | Op::Reload)
-            || (cur == Op::Restart && self.stage_start().is_some())
-        {
+        // 启动 / reload 阶段中的更高优先级命令: 中断当前阶段, 再执行新命令
+        if matches!(cur, Op::Start | Op::Reload) {
             let mut actions = self.abort_child_op(cur, new);
             actions.extend(self.begin_request(new));
             return actions;
         }
 
-        match cur {
-            Op::Restart | Op::Stop => self.preempt_stopping(cur, new),
-            _ => unreachable!("only start / reload / restart / stop can be preempted"),
-        }
+        // 停止阶段中的更高优先级命令: 接管当前停止流程
+        debug_assert!(matches!(
+            (cur, new),
+            (Op::Stop, Op::Kill) | (Op::Restart, Op::Stop | Op::Kill)
+        ));
+        self.preempt_stopping(cur, new)
     }
 
     /// 中断启动 / reload 阶段, 为新命令做准备
@@ -615,10 +573,6 @@ impl Sm {
         let mut actions = vec![SmOutput::ReplyPending(Err(preempted(new)))];
 
         self.cancel_stage_timer(&mut actions);
-        if self.restart_scheduled {
-            self.restart_scheduled = false;
-            actions.push(SmOutput::CancelTimer(TimerKind::Restart));
-        }
 
         // reload 进程不属于停止流程: 直接终止
         if cur == Op::Reload {
@@ -630,9 +584,7 @@ impl Sm {
 
         // 启动阶段中断: 尚未回报的 start.* 进程接管为主进程, 交由后续停止流程终止
         let adopt = self.spawning.take().filter(|name| {
-            matches!(cur, Op::Start | Op::Restart)
-                && name.kind == SubProcKind::Start
-                && self.main.is_none()
+            cur == Op::Start && name.kind == SubProcKind::Start && self.main.is_none()
         });
         if let Some(name) = adopt {
             self.main = Some(name);
@@ -647,35 +599,35 @@ impl Sm {
         actions
     }
 
-    /// 停止阶段被更高优先级命令中断 (restart 的停止部分 / stop)
+    /// 停止阶段被更高优先级命令中断
     fn preempt_stopping(&mut self, cur: Op, new: Op) -> Vec<SmOutput> {
         let mut actions = vec![SmOutput::ReplyPending(Err(preempted(new)))];
         self.op = Some(new);
 
         match new {
-            // restart 的停止部分被 stop 接管: 继续当前停止流程, 不再启动
+            // restart 的停止部分被 stop 接管: 继续当前停止流程, 不再重启
             Op::Stop => {
-                debug_assert!(matches!(cur, Op::Restart));
-                if let Some(stop) = self.stage_stop_mut() {
-                    stop.mode = StopMode::Stop;
-                    if stop.reason == StopReason::Restart {
-                        stop.reason = StopReason::Command;
-                    }
-                }
+                debug_assert!(cur == Op::Restart);
+                self.take_over_stop(StopMode::Stop);
             }
             // stop / restart 的停止部分被 kill 接管: 立即强制终止
             Op::Kill => {
-                if let Some(stop) = self.stage_stop_mut() {
-                    stop.mode = StopMode::Kill;
-                    if stop.reason == StopReason::Restart {
-                        stop.reason = StopReason::Command;
-                    }
-                }
+                self.take_over_stop(StopMode::Kill);
                 actions.extend(self.kill_all_stopping());
             }
             _ => unreachable!("only stop / kill can preempt a stopping operation"),
         }
         actions
+    }
+
+    /// 接管当前停止流程: 更新停止模式, 并把 restart 的停止原因改为显式命令
+    fn take_over_stop(&mut self, mode: StopMode) {
+        if let Some(stop) = self.stage_stop_mut() {
+            stop.mode = mode;
+            if stop.reason == StopReason::Restart {
+                stop.reason = StopReason::Command;
+            }
+        }
     }
 
     /// 自然退出触发的停止阶段中收到 stop / kill: 接管当前停止流程
@@ -695,6 +647,13 @@ impl Sm {
                 self.kill_all_stopping()
             }
         }
+    }
+
+    /// 自然退出触发的停止阶段中收到 restart: 接管当前停止流程,
+    /// 完成后上报 restart 退出原因.
+    fn adopt_restart(&mut self) -> Vec<SmOutput> {
+        self.op = Some(Op::Restart);
+        Vec::new()
     }
 
     /// 强制终止停止流程中的所有进程, 并等待其退出
@@ -749,6 +708,7 @@ impl Sm {
             SubProcMO::Exited(info) | SubProcMO::WaitFailed { info, .. } => {
                 self.handle_exited(info)
             }
+            SubProcMO::ControlFailed { info, err } => self.handle_control_failed(info.name, err),
         }
     }
 
@@ -795,7 +755,7 @@ impl Sm {
         // simple 类型: 第一条 ExecStart 启动即视为启动完成
         if self.conf.service.service_type == ServiceType::Simple {
             self.start_completed = true;
-            if matches!(self.op, Some(Op::Start | Op::Restart)) {
+            if matches!(self.op, Some(Op::Start)) {
                 return self.reply_op(Ok(())).into_iter().collect();
             }
         }
@@ -854,13 +814,13 @@ impl Sm {
         }
         self.exit_status = info.exit_code;
 
-        let in_stop = self.stage_stop().is_some();
-        let terminate = self
-            .stage_stop()
-            .is_some_and(|s| s.step == StopStep::Terminate);
-        let stop_timeout = self.stage_stop().is_some_and(|s| s.exec.timeout_hit);
-        let in_start = self.stage_start().is_some();
-        let start_timeout = self.stage_start().is_some_and(|s| s.timeout_hit);
+        let stop = self.stage_stop();
+        let in_stop = stop.is_some();
+        let terminate = stop.is_some_and(|s| s.step == StopStep::Terminate);
+        let stop_timeout = stop.is_some_and(|s| s.exec.timeout_hit);
+        let start = self.stage_start();
+        let in_start = start.is_some();
+        let start_timeout = start.is_some_and(|s| s.timeout_hit);
         let in_reload = self.stage_reload().is_some();
 
         // 停止阶段: 等待主进程退出
@@ -976,7 +936,7 @@ impl Sm {
         }
         if !info.success {
             return self.finish_reload(Err(SysdError::Failed(
-                t!("sysd.execreload_failed", name = self.conf.name).to_string(),
+                t!("sysd.err_execreload_failed", name = self.conf.name).to_string(),
             )));
         }
         self.spawn_next(SubProcKind::Reload)
@@ -1014,7 +974,7 @@ impl Sm {
             }
             return self.finish_after_main_gone();
         }
-        // 进程无法启动同样按失败处理, 并遵守 Restart 策略
+        // 进程无法启动同样按失败处理 (是否自动重启由 ServiceRestart 决定)
         let mut actions = Vec::new();
         self.cancel_stage_timer(&mut actions);
         self.stage = Stage::Idle;
@@ -1027,6 +987,42 @@ impl Sm {
         // ExecStop 无法启动: 记为停止失败, 不再执行后续 ExecStop
         self.mark_stop_failed();
         self.advance_stop()
+    }
+
+    /// SubProc 控制命令发送失败.
+    ///
+    /// 此时进程可能仍在运行, 后续不会再有可等待的退出事件. 停止 / 启动阶段
+    /// 必须立即结束, 否则命令或系统退出会永久挂起. 迟到的 SubProc 事件由
+    /// `ignored` 忽略, 进程本身在 ServiceS actor 退出时由 `kill_on_drop` 清理.
+    fn handle_control_failed(&mut self, name: SubProcName, err: SysdError) -> Vec<SmOutput> {
+        if self.ignored.remove(&name) {
+            if self.main.as_ref() == Some(&name) {
+                self.main = None;
+            }
+            return self.finish_after_main_gone();
+        }
+
+        self.ignored.insert(name.clone());
+        if self.main.as_ref() == Some(&name) {
+            self.main = None;
+        }
+
+        if self.stage_stop().is_some() {
+            if let Some(stop) = self.stage_stop_mut() {
+                stop.failed = true;
+            }
+            return self.finish_stop();
+        }
+
+        if self.stage_start().is_some() {
+            return self.finish_dead(false, Err(err));
+        }
+
+        if self.stage_reload().is_some() {
+            return self.finish_reload(Err(err));
+        }
+
+        self.finish_after_main_gone()
     }
 
     /// 主进程已消失时, 若停止流程只差它, 继续完成停止
@@ -1046,14 +1042,14 @@ impl Sm {
         (UnitSta::from(self.state), self.state)
     }
 
-    /// 当前详细状态快照
-    fn query_status(&self) -> ServiceStatusInfo {
+    /// 当前详细状态快照 (供 actor 检测变化并上报给 ServiceD)
+    pub fn status_info(&self) -> ServiceStatusInfo {
         let (active, sub) = self.active_sub();
         ServiceStatusInfo {
             active,
             sub,
             pid: self.child_pid(),
-            restart_count: self.restart_count,
+            restart_count: 0,
             exit_status: self.exit_status,
             since: self.state_since,
         }
@@ -1064,31 +1060,21 @@ impl Sm {
         matches!(self.state, ServiceSta::Failed)
     }
 
-    /// 当前终止状态快照
-    fn status(&self) -> ServiceStatus {
-        ServiceStatus {
-            failed: self.failed(),
-            restart_count: self.restart_count,
-            exit_status: self.exit_status,
-            since: self.state_since,
-        }
-    }
-
-    /// 构造退出请求动作 (上报状态, 由 ServiceD 回发 Exit)
+    /// 构造退出请求动作 (上报状态与退出原因, 由 ServiceD 回发 Exit)
     ///
-    /// 调用后 `exiting` 置位: 之后到达的命令一律拒绝 (只回 Ok 或错误), 避免出现
-    /// "命令看似成功, 但进程随即被 ServiceS 退出清理" 的竞态.
-    fn request_exit(&mut self) -> Vec<SmOutput> {
+    /// 调用后 `exiting` 置位: 之后到达的命令一律拒绝 (只回 Ok 或错误),
+    /// 避免出现 "命令看似成功, 但进程随即被 ServiceS 退出清理" 的竞态.
+    fn request_exit(&mut self, cause: ServiceExitCause) -> Vec<SmOutput> {
         self.exiting = true;
         vec![SmOutput::RequestExit {
-            status: self.status(),
+            status: self.status_info(),
+            cause,
         }]
     }
 
     /// 是否 active (Run / Exited / Reload)
     ///
-    /// 与 systemd 的 `UNIT_IS_ACTIVE_OR_RELOADING` 对应: reload 期间单元仍然算 active,
-    /// 因此 `try-restart` / `try-reload-or-restart` 在 reload 中会真的重启.
+    /// 与 systemd 的 `UNIT_IS_ACTIVE_OR_RELOADING` 对应: reload 期间单元仍然算 active.
     fn service_active(&self) -> bool {
         matches!(
             self.state,
@@ -1108,43 +1094,6 @@ impl Sm {
         self.main.is_some() || self.has_running_kind(SubProcKind::Stop)
     }
 
-    /// 启动限流的统计截止时间 (未启用限流时为 None)
-    fn start_limit_cutoff(&self) -> Option<Instant> {
-        let interval = self.conf.start_limit_interval_sec;
-        (interval > 0).then(|| Instant::now() - Duration::from_secs(interval as u64))
-    }
-
-    /// 是否达到启动限流
-    fn start_limit_hit(&self) -> bool {
-        if self.conf.start_limit_burst == 0 {
-            return false;
-        }
-        let Some(cutoff) = self.start_limit_cutoff() else {
-            return false;
-        };
-        self.start_attempts.iter().filter(|t| **t >= cutoff).count()
-            >= self.conf.start_limit_burst as usize
-    }
-
-    /// 记录一次启动尝试 (用于启动限流)
-    fn record_start_attempt(&mut self) {
-        let Some(cutoff) = self.start_limit_cutoff() else {
-            return;
-        };
-        while self.start_attempts.front().is_some_and(|t| *t < cutoff) {
-            self.start_attempts.pop_front();
-        }
-        self.start_attempts.push_back(Instant::now());
-    }
-
-    /// 重置 failed 状态与启动限流计数
-    fn reset_failed(&mut self) {
-        self.start_attempts.clear();
-        if matches!(self.state, ServiceSta::Failed) {
-            self.set_state(ServiceSta::Dead);
-        }
-    }
-
     /// 完成当前命令并清除正在执行的操作, 由 actor 选择对应的回执
     fn reply_op(&mut self, result: Result<(), SysdError>) -> Option<SmOutput> {
         self.op.take().map(|_| SmOutput::ReplyOp(result))
@@ -1152,12 +1101,11 @@ impl Sm {
 
     /// 开始启动阶段 (设置状态并启动第一条 `ExecStart`)
     ///
-    /// 不负责记录启动限流, 也不重置自动重启次数与 op. 由调用方处理.
+    /// 不负责设置 op. 由调用方处理.
     fn begin_start(&mut self) -> Vec<SmOutput> {
         self.clear_kind(SubProcKind::Start);
         self.main = None;
         self.exit_status = None;
-        self.restart_scheduled = false;
         self.start_completed = false;
         self.stage = Stage::Start(ExecSeq::new());
 
@@ -1246,7 +1194,7 @@ impl Sm {
         } else {
             Err(SysdError::Failed(
                 t!(
-                    "sysd.execstart_exited",
+                    "sysd.err_execstart_exited",
                     status = self.exit_status.unwrap_or(1)
                 )
                 .to_string(),
@@ -1256,10 +1204,10 @@ impl Sm {
         actions
     }
 
-    /// 进入终态 (Dead / Exited / Failed), 并按 `Restart` 策略决定是否自动重启.
+    /// 进入终态 (Dead / Exited / Failed), 并上报退出原因.
     ///
     /// `success` 为进程是否成功退出, `result` 用于回复挂起的命令.
-    /// 对应 systemd 的 `service_enter_dead()`.
+    /// 是否自动重启由 ServiceD 根据 [`ServiceExitCause`] 决定.
     fn finish_dead(&mut self, success: bool, result: Result<(), SysdError>) -> Vec<SmOutput> {
         let mut actions = Vec::new();
         self.cancel_stage_timer(&mut actions);
@@ -1277,35 +1225,7 @@ impl Sm {
             ServiceSta::Failed
         });
 
-        // 用户已请求停止, 或单元保持 active (`RemainAfterExit=yes`): 不自动重启.
-        // 后者对应 systemd: 单元停在 `active (exited)`, 不会进入 `service_enter_dead()`.
-        let should_restart = !self.stop_requested()
-            && !matches!(self.state, ServiceSta::Exited)
-            && match self.conf.service.restart {
-                RestartPolicy::Always => true,
-                RestartPolicy::OnFailure => !success,
-                RestartPolicy::No => false,
-            };
-
-        if should_restart {
-            if self.start_limit_hit() {
-                self.set_state(ServiceSta::Failed);
-                actions.extend(self.reply_op(Err(failed_err())));
-                actions.extend(self.request_exit());
-                return actions;
-            }
-            self.record_start_attempt();
-            self.set_state(ServiceSta::AutoRestartQueued);
-            self.restart_count += 1;
-            self.restart_scheduled = true;
-            actions.extend(self.reply_op(result));
-            actions.push(SmOutput::ScheduleTimer {
-                kind: TimerKind::Restart,
-                secs: self.conf.service.restart_sec,
-            });
-            return actions;
-        }
-
+        // `RemainAfterExit=yes`: 单元停在 active (exited), ServiceS 继续常驻
         if matches!(self.state, ServiceSta::Exited) {
             actions.extend(self.reply_op(Ok(())));
             return actions;
@@ -1320,7 +1240,7 @@ impl Sm {
             Ok(())
         };
         actions.extend(self.reply_op(result));
-        actions.extend(self.request_exit());
+        actions.extend(self.request_exit(ServiceExitCause::Natural { success }));
         actions
     }
 
@@ -1329,71 +1249,47 @@ impl Sm {
         if self.main.is_some() || self.service_active() || matches!(self.state, ServiceSta::Start) {
             return vec![SmOutput::ReplyCmd(Ok(()))];
         }
-        if self.start_limit_hit() {
-            return self.fail_start_limit();
-        }
-
-        let mut actions = Vec::new();
-        if self.restart_scheduled {
-            actions.push(SmOutput::CancelTimer(TimerKind::Restart));
-            self.restart_scheduled = false;
-        }
-        self.record_start_attempt();
-        self.restart_count = 0;
         self.op = Some(Op::Start);
-        actions.extend(self.begin_start());
-        actions
-    }
-
-    /// 启动限流命中: 单元进入 failed 并退出
-    ///
-    /// 对应 `service_test_startable()` 的 `service_enter_dead(SERVICE_FAILURE_START_LIMIT_HIT)`.
-    fn fail_start_limit(&mut self) -> Vec<SmOutput> {
-        let mut actions = vec![res_err(t!("sysd.start_limit_hit").to_string())];
-        if self.restart_scheduled {
-            self.restart_scheduled = false;
-            actions.push(SmOutput::CancelTimer(TimerKind::Restart));
-        }
-        self.cancel_stage_timer(&mut actions);
-        self.stage = Stage::Idle;
-        self.set_state(ServiceSta::Failed);
-        actions.extend(self.request_exit());
-        actions
+        self.begin_start()
     }
 
     /// Reload 命令
     fn begin_reload_cmd(&mut self) -> Vec<SmOutput> {
         if !self.service_active() {
             return vec![res_err(
-                t!("sysd.unit_is_not_running", name = self.conf.name).to_string(),
+                t!("sysd.err_unit_not_running", name = self.conf.name).to_string(),
             )];
         }
         self.op = Some(Op::Reload);
         self.begin_reload()
     }
 
-    /// Restart 命令 (先停止, 再启动)
+    /// Restart 命令: 按特殊 stop 执行, 完成后上报 restart 退出原因.
+    ///
+    /// 新实例由 ServiceRestart 通过 UnitD 启动.
     fn begin_restart_cmd(&mut self) -> Vec<SmOutput> {
-        if self.main.is_some() || self.service_active() {
-            if self.start_limit_hit() {
-                return vec![res_err(t!("sysd.start_limit_hit").to_string())];
-            }
-            self.record_start_attempt();
-            self.restart_count = 0;
-            self.op = Some(Op::Restart);
-            self.restart_stop_stage()
-        } else {
-            self.begin_start_cmd()
+        let mut actions = Vec::new();
+        self.cancel_stage_timer(&mut actions);
+
+        let active = self.service_active();
+        let have_main = self.main.is_some();
+
+        // 没有可停止的运行状态: 直接结束本次运行
+        if !have_main && !active {
+            actions.extend(self.finish_run(ServiceExitCause::Restart));
+            return actions;
         }
+
+        self.op = Some(Op::Restart);
+        // 启动尚未完成时不执行 ExecStop
+        let run_exec_stop = !self.conf.service.exec_stop.is_empty() && self.start_completed;
+        actions.extend(self.begin_stop_stage(StopMode::Stop, StopReason::Restart, run_exec_stop));
+        actions
     }
 
     /// Stop / Kill 命令
     fn begin_stop_cmd(&mut self, mode: StopMode) -> Vec<SmOutput> {
         let mut actions = Vec::new();
-        if self.restart_scheduled {
-            self.restart_scheduled = false;
-            actions.push(SmOutput::CancelTimer(TimerKind::Restart));
-        }
         self.cancel_stage_timer(&mut actions);
 
         let active = self.service_active();
@@ -1411,21 +1307,17 @@ impl Sm {
             });
             actions.extend(self.begin_stop_stage(mode, StopReason::Command, have_exec_stop));
         } else {
-            self.stage = Stage::Idle;
-            self.set_state(ServiceSta::Dead);
-            actions.push(SmOutput::ReplyCmd(Ok(())));
-            actions.extend(self.request_exit());
+            actions.extend(self.finish_run(ServiceExitCause::Stopped));
         }
         actions
     }
 
-    /// Restart 的停止阶段
-    fn restart_stop_stage(&mut self) -> Vec<SmOutput> {
-        self.restart_scheduled = false;
-        let mut actions = Vec::new();
-        self.cancel_stage_timer(&mut actions);
-        let run_exec_stop = !self.conf.service.exec_stop.is_empty() && self.start_completed;
-        actions.extend(self.begin_stop_stage(StopMode::Stop, StopReason::Restart, run_exec_stop));
+    /// 没有可停止的运行状态: 直接结束本次运行 (回复命令并请求退出)
+    fn finish_run(&mut self, cause: ServiceExitCause) -> Vec<SmOutput> {
+        self.stage = Stage::Idle;
+        self.set_state(ServiceSta::Dead);
+        let mut actions = vec![SmOutput::ReplyCmd(Ok(()))];
+        actions.extend(self.request_exit(cause));
         actions
     }
 
@@ -1443,7 +1335,7 @@ impl Sm {
 
         self.clear_kind(SubProcKind::Stop);
 
-        let timer = self.conf.service.timeout_stop_sec > 0;
+        let timer = (self.conf.service.timeout_stop_sec > 0).then(|| self.new_timer_generation());
         self.stage = Stage::Stop(StopStage {
             exec: ExecSeq {
                 next: 0,
@@ -1457,10 +1349,11 @@ impl Sm {
         });
 
         let mut actions = Vec::new();
-        if timer {
+        if let Some(generation) = timer {
             actions.push(SmOutput::ScheduleTimer {
                 kind: TimerKind::Stop,
                 secs: self.conf.service.timeout_stop_sec,
+                generation,
             });
         }
 
@@ -1505,41 +1398,44 @@ impl Sm {
 
         let failed = stop.failed || stop.exec.timeout_hit;
         let mut actions = Vec::new();
-        if stop.exec.timer {
+        if stop.exec.timer.is_some() {
             actions.push(SmOutput::CancelTimer(TimerKind::Stop));
         }
 
-        match stop.reason {
-            // 停止后重新启动
-            StopReason::Restart => {
-                actions.extend(self.begin_start());
-                return actions;
-            }
-            // 自然退出触发的停止阶段结束: 回到终态处理 (含 Restart 策略)
-            StopReason::Natural(success) => {
-                // 期间收到了 stop / kill 命令: 按显式停止收尾
-                if self.op.is_some() {
-                    self.set_state(ServiceSta::Dead);
-                    actions.extend(self.reply_op(Ok(())));
-                    actions.extend(self.request_exit());
-                    return actions;
-                }
-                actions.extend(self.finish_dead(success && !failed, Ok(())));
-                return actions;
-            }
-            StopReason::Command => {}
+        // 显式退出原因 (restart 命令, 或自然退出期间收到 stop / kill / restart):
+        // 直接结束本次运行, 由 ServiceRestart 决定后续动作.
+        let explicit = match stop.reason {
+            StopReason::Restart => Some(ServiceExitCause::Restart),
+            StopReason::Natural(_) if self.op.is_some() => Some(if self.op == Some(Op::Restart) {
+                ServiceExitCause::Restart
+            } else {
+                ServiceExitCause::Stopped
+            }),
+            _ => None,
+        };
+        if let Some(cause) = explicit {
+            self.set_state(ServiceSta::Dead);
+            self.main = None;
+            actions.extend(self.reply_op(Ok(())));
+            actions.extend(self.request_exit(cause));
+            return actions;
         }
 
+        // 自然退出触发的停止阶段结束: 回到终态处理 (退出原因仍为自然退出)
+        if let StopReason::Natural(success) = stop.reason {
+            actions.extend(self.finish_dead(success && !failed, Ok(())));
+            return actions;
+        }
+
+        // 停止结果的失败只反映在状态上, 命令本身仍算成功
         self.set_state(if failed {
             ServiceSta::Failed
         } else {
             ServiceSta::Dead
         });
         self.main = None;
-
-        // 停止结果的失败只反映在状态上, 命令本身仍算成功
         actions.extend(self.reply_op(Ok(())));
-        actions.extend(self.request_exit());
+        actions.extend(self.request_exit(ServiceExitCause::Stopped));
         actions
     }
 
@@ -1585,24 +1481,14 @@ impl Sm {
         actions
     }
 
-    /// 重启定时器到期
-    fn handle_restart_timer(&mut self) -> Vec<SmOutput> {
-        if !self.restart_scheduled {
-            return Vec::new();
-        }
-        self.restart_scheduled = false;
-        if self.op.is_some() || self.stop_requested() {
-            return Vec::new();
-        }
-        self.begin_start()
-    }
-
     /// 启动 / reload 阶段超时
-    fn handle_start_timeout(&mut self) -> Vec<SmOutput> {
-        let start_timer = self.stage_start().is_some_and(|s| s.timer);
+    fn handle_start_timeout(&mut self, generation: u64) -> Vec<SmOutput> {
+        let start_timer = self
+            .stage_start()
+            .is_some_and(|s| s.timer == Some(generation));
         if start_timer {
             if let Some(start) = self.stage_start_mut() {
-                start.timer = false;
+                start.timer = None;
                 start.timeout_hit = true;
             }
             self.set_state(ServiceSta::StopSigterm);
@@ -1613,9 +1499,12 @@ impl Sm {
                 .unwrap_or_default();
         }
 
-        if self.stage_reload().is_some_and(|r| r.exec.timer) {
+        if self
+            .stage_reload()
+            .is_some_and(|r| r.exec.timer == Some(generation))
+        {
             if let Some(reload) = self.stage_reload_mut() {
-                reload.exec.timer = false;
+                reload.exec.timer = None;
             }
             return self.handle_reload_timeout();
         }
@@ -1624,14 +1513,14 @@ impl Sm {
     }
 
     /// 停止阶段超时: 强制终止所有相关 SubProc
-    fn handle_stop_timeout(&mut self) -> Vec<SmOutput> {
+    fn handle_stop_timeout(&mut self, generation: u64) -> Vec<SmOutput> {
         let Some(stop) = self.stage_stop_mut() else {
             return Vec::new();
         };
-        if !stop.exec.timer {
+        if stop.exec.timer != Some(generation) {
             return Vec::new();
         }
-        stop.exec.timer = false;
+        stop.exec.timer = None;
         stop.exec.timeout_hit = true;
 
         let mut actions = Vec::new();
@@ -1666,26 +1555,17 @@ fn res_err(msg: impl Into<String>) -> SmOutput {
 
 /// 构造通用失败错误
 fn failed_err() -> SysdError {
-    SysdError::Failed(t!("sysd.service_failed").to_string())
+    SysdError::Failed(t!("sysd.err_service_failed").to_string())
 }
 
 /// 构造 "被更高优先级命令中断" 错误
 fn preempted(op: Op) -> SysdError {
-    SysdError::Failed(t!("sysd.service_op_preempted", op = op.name()).to_string())
+    SysdError::Failed(t!("sysd.err_service_op_preempted", op = op.name()).to_string())
 }
 
 /// 构造向 SubProc 下发控制命令的动作
 fn sub_cmd(name: SubProcName, cmd: SubProcMI) -> Vec<SmOutput> {
     vec![SmOutput::SubProc { name, cmd }]
-}
-
-/// 序列化启动尝试时间戳 (ISO 格式)
-fn serialize_instants<S>(v: &VecDeque<Instant>, s: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    let v: Vec<String> = v.iter().map(instant_iso).collect();
-    v.serialize(s)
 }
 
 #[cfg(test)]

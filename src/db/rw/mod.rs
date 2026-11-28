@@ -41,7 +41,9 @@ impl DbRw {
         self.db.with_tx(|tx| {
             let mut stmt = tx
                 .prepare("SELECT name, enabled, masked FROM unit ORDER BY name")
-                .map_err(|e| DbError::Sqlite(t!("db.unit_list_all", err = e).to_string()))?;
+                .map_err(|e| {
+                    DbError::Sqlite(t!("db.err_op", op = "unit_list_all", err = e).to_string())
+                })?;
             let rows = stmt
                 .query_map([], |row| {
                     Ok(UnitState {
@@ -50,12 +52,14 @@ impl DbRw {
                         masked: row.get::<_, i64>(2)? != 0,
                     })
                 })
-                .map_err(|e| DbError::Sqlite(t!("db.unit_list_all", err = e).to_string()))?;
+                .map_err(|e| {
+                    DbError::Sqlite(t!("db.err_op", op = "unit_list_all", err = e).to_string())
+                })?;
             let mut out = Vec::new();
             for r in rows {
-                out.push(
-                    r.map_err(|e| DbError::Sqlite(t!("db.unit_list_all", err = e).to_string()))?,
-                );
+                out.push(r.map_err(|e| {
+                    DbError::Sqlite(t!("db.err_op", op = "unit_list_all", err = e).to_string())
+                })?);
             }
             Ok(out)
         })
@@ -69,14 +73,14 @@ impl DbRw {
         self.db.with_tx(|tx| {
             if !state.enabled && !state.masked {
                 tx.execute("DELETE FROM unit WHERE name = ?1", rusqlite::params![state.name])
-                    .map_err(|e| DbError::Sqlite(t!("db.unit_write", err = e).to_string()))?;
+                    .map_err(|e| DbError::Sqlite(t!("db.err_op", op = "unit_write", err = e).to_string()))?;
             } else {
                 tx.execute(
                     "INSERT INTO unit (name, enabled, masked) VALUES (?1, ?2, ?3)
                      ON CONFLICT(name) DO UPDATE SET enabled = excluded.enabled, masked = excluded.masked",
                     rusqlite::params![state.name, state.enabled as i32, state.masked as i32],
                 )
-                .map_err(|e| DbError::Sqlite(t!("db.unit_write", err = e).to_string()))?;
+                .map_err(|e| DbError::Sqlite(t!("db.err_op", op = "unit_write", err = e).to_string()))?;
             }
             Ok(())
         })
@@ -108,8 +112,10 @@ pub(super) enum DbRequest {
 /// 把请求投递给主数据库读写线程 (非阻塞)
 pub(super) fn send_req(tx: &SyncSender<DbRequest>, req: DbRequest) -> Result<(), DbError> {
     tx.try_send(req).map_err(|e| match e {
-        mpsc::TrySendError::Full(_) => DbError::Busy(t!("db.buffer_full").to_string()),
-        mpsc::TrySendError::Disconnected(_) => DbError::Msg(t!("db.worker_stopped").to_string()),
+        mpsc::TrySendError::Full(_) => DbError::Busy(t!("db.err_buffer_full").to_string()),
+        mpsc::TrySendError::Disconnected(_) => {
+            DbError::Msg(t!("db.err_worker_stopped").to_string())
+        }
     })
 }
 
@@ -118,7 +124,7 @@ pub(super) async fn recv_resp<T>(rx: oneshot::Receiver<Result<T, DbError>>) -> R
     match rx.await {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => Err(e),
-        Err(_) => Err(DbError::Msg(t!("db.worker_stopped").to_string())),
+        Err(_) => Err(DbError::Msg(t!("db.err_worker_stopped").to_string())),
     }
 }
 
@@ -159,7 +165,7 @@ impl DbClient {
         thread::Builder::new()
             .name("pm-sysd-w-db".to_string())
             .spawn(move || db_worker(rw, req_rx))
-            .map_err(|e| DbError::Msg(t!("db.spawn_worker", err = e).to_string()))?;
+            .map_err(|e| DbError::Msg(t!("db.err_spawn_worker", err = e).to_string()))?;
 
         Ok(Self { req_tx })
     }

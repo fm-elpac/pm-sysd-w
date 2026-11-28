@@ -209,12 +209,11 @@ impl UnitS {
     pub fn target_units(&self, target: &str) -> Vec<String> {
         let mut out = Vec::new();
         for name in self.current.keys() {
-            if self.enable_sta(name) == EnableSta::Enabled {
-                if let Some(w) = self.current.get(name).and_then(|e| e.wanted_by()) {
-                    if w == target {
-                        out.push(name.clone());
-                    }
-                }
+            let Some(wanted_by) = self.current.get(name).and_then(|e| e.wanted_by()) else {
+                continue;
+            };
+            if self.enable_sta(name) == EnableSta::Enabled && wanted_by == target {
+                out.push(name.clone());
             }
         }
         out.sort();

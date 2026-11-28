@@ -28,11 +28,11 @@ mod init;
 mod ipc;
 mod proc;
 
-#[cfg(test)]
-mod test;
-
 pub use error::PaError;
-pub use init::{self_service_name, soft_reboot, spawn_signal_watch};
+pub use init::{
+    InitReport, init_report, self_service_name, set_shutdown_timeout, soft_reboot,
+    spawn_signal_watch,
+};
 pub use ipc::{Instance, IpcAcl, SysdClient, SysdConn, SysdListener, choose_transport, ipc_exists};
 pub(crate) use ipc::{recv_line, send_line};
 pub use proc::{NativeProc, SpawnOptions};
@@ -119,3 +119,6 @@ impl From<crate::p_w::PwError> for PaError {
         }
     }
 }
+
+#[cfg(test)]
+mod test;

@@ -131,9 +131,10 @@ sqlite-vacuum
 - `list-dependencies` returns an empty result because unit dependencies are not
   implemented yet.
 
-- `daemon-reload` re-reads the config file and refreshes the enable / mask
-  state; while a reload is in progress, `enable` / `disable` / `reenable` /
-  `mask` / `unmask` report an error, and concurrent `daemon-reload` requests are
-  not allowed.
+- `daemon-reload` re-reads the config file, refreshes the enable / mask state,
+  and updates runtime log settings such as the cleanup interval, retention
+  period and log file size cap. While a reload is in progress, `enable` /
+  `disable` / `reenable` / `mask` / `unmask` report an error, and concurrent
+  `daemon-reload` requests are not allowed.
 
 - `set-default` initially supports only `default.target`; other values error.

@@ -46,6 +46,7 @@ pm-sysd-log --user --clean
 - 日志默认仅保留最近 72 小时, 每 1 小时按固定周期自动清理一次, 并每 10 分钟
   检查一次日志数据总大小, 超过上限时立即清理. 可通过 `[env] SYSD_LOG_CLEAN_M` /
   `SYSD_LOG_CLEAN_SIZE_S` / `SYSD_LOG_RETENTION_M` 修改 (见 `config.md`).
+  修改后执行 daemon-reload 即可生效, 无需重启 pm-sysd-init.
 
 - 若配置了 `SYSD_LOG_FILE_DIR`, 日志存储在日志文件目录的 `ULID.log` 文件中,
   查询时按时间顺序读取, 翻页使用游标. 不同实例必须使用不同的日志文件目录.

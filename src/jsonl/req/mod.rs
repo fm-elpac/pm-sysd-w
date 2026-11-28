@@ -214,5 +214,25 @@ pub enum SdReqUnitOp {
     ResetFailed,
 }
 
+impl SdReqUnitOp {
+    /// 是否为 restart 类操作 (由 ServiceRestart 决策)
+    pub fn is_restart(&self) -> bool {
+        matches!(
+            self,
+            Self::Restart | Self::TryRestart | Self::ReloadOrRestart | Self::TryReloadOrRestart
+        )
+    }
+
+    /// 是否为 try 类操作 (unit 未运行时为 no-op)
+    pub fn is_try_restart(&self) -> bool {
+        matches!(self, Self::TryRestart | Self::TryReloadOrRestart)
+    }
+
+    /// 是否为先 reload, 无 `ExecReload` 时 restart 的操作
+    pub fn is_reload_or_restart(&self) -> bool {
+        matches!(self, Self::ReloadOrRestart | Self::TryReloadOrRestart)
+    }
+}
+
 #[cfg(test)]
 mod test;

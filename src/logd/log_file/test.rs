@@ -1,18 +1,38 @@
 //! logd::log_file 写入线程测试.
 
-use std::{fs, io::Write, path::Path};
+use std::{fs, io::Write, path::Path, time::Duration};
 
+use tokio::sync::watch;
 use ulid::Ulid;
 
 use crate::{
     conf::limit::SysdLimit,
     db::LogPos,
     jsonl::{Hello, SdResLogI},
-    logd::{LogD, LogFileQuery, LogdConf},
+    logd::{LogD, LogFileQuery, LogdConf, LogdConf0},
     test::TempDir,
 };
 
 use super::{FileWriter, LOG_FILE_MAX_BYTE, clean_old_files, list_log_files, total_size};
+
+/// 构造运行时配置 (只关心单个日志文件最大字节数)
+fn conf(log_file_byte: u64) -> LogdConf {
+    LogdConf {
+        log_file_byte,
+        log_total_byte: u64::MAX,
+        log_clean_interval: Duration::from_secs(3600),
+        log_clean_size_interval: Duration::from_secs(3600),
+        log_retention: Duration::ZERO,
+        log_ro_query_timeout: Duration::ZERO,
+    }
+}
+
+/// 构造运行时配置接收端 (发送端丢弃后接收端仍可读取配置)
+fn conf_rx(log_file_byte: u64) -> watch::Receiver<LogdConf> {
+    let (tx, rx) = watch::channel(conf(log_file_byte));
+    drop(tx);
+    rx
+}
 
 fn msg(ts: &str, level: &str, unit: Option<&str>, text: &str) -> SdResLogI {
     SdResLogI {
@@ -76,17 +96,22 @@ async fn spawn_writes_and_flush() {
     let log_dir_s = log_dir.to_string_lossy().into_owned();
 
     let limit = SysdLimit::default();
-    let conf = LogdConf {
+    let conf0 = LogdConf0 {
         db_log_path: String::new(),
         db_log_no_index: false,
         log_file_dir: Some(log_dir_s.clone()),
+    };
+    let conf = LogdConf {
         log_file_byte: LOG_FILE_MAX_BYTE,
         log_total_byte: 2 * 1024 * 1024 * 1024,
-        log_clean_interval: crate::conf::SYSD_LOG_CLEAN_M_DEFAULT,
-        log_clean_size_interval: crate::conf::SYSD_LOG_CLEAN_SIZE_S_DEFAULT,
-        log_retention: crate::conf::SYSD_LOG_RETENTION_M_DEFAULT,
+        log_clean_interval: crate::conf::DEFAULT_SYSD_LOG_CLEAN_M,
+        log_clean_size_interval: crate::conf::DEFAULT_SYSD_LOG_CLEAN_SIZE_S,
+        log_retention: crate::conf::DEFAULT_SYSD_LOG_RETENTION_M,
+        log_ro_query_timeout: Duration::from_millis(
+            crate::conf::DEFAULT_SYSD_LOG_RO_QUERY_TIMEOUT_MS,
+        ),
     };
-    let logd = LogD::spawn(&limit, &conf).unwrap();
+    let logd = LogD::spawn(&limit, &conf0, &conf).unwrap();
 
     let src = logd.src("test").await;
     src.info("hello").await;
@@ -122,7 +147,7 @@ fn clean_rotates_and_deletes_old_files() {
     let mut w = FileWriter::open_new(
         &log_dir,
         SysdLimit::default().log_pending_byte,
-        LOG_FILE_MAX_BYTE,
+        conf_rx(LOG_FILE_MAX_BYTE),
     )
     .unwrap();
     w.append_batch(&[msg("2026-11-22T00:00:00.000Z", "info", None, "new")])
@@ -223,7 +248,7 @@ fn append_rotates_at_max_byte() {
 
     // 用很小的上限验证换新逻辑, 避免测试写入真实的 4GB 数据.
     let max_byte = 200u64;
-    let mut w = FileWriter::open_new(&log_dir, 4096, max_byte).unwrap();
+    let mut w = FileWriter::open_new(&log_dir, 4096, conf_rx(max_byte)).unwrap();
 
     let logs: Vec<_> = (0..20)
         .map(|i| {
@@ -255,6 +280,26 @@ fn append_rotates_at_max_byte() {
             max_byte
         );
     }
+}
+
+#[test]
+fn append_uses_updated_max_byte() {
+    let dir = TempDir::new("log-file");
+    let log_dir = dir.path().join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+
+    // 上限很大: 第一次写入不换新文件
+    let (tx, rx) = watch::channel(conf(u64::MAX));
+    let mut w = FileWriter::open_new(&log_dir, 4096, rx).unwrap();
+    w.append_batch(&[msg("2026-11-22T00:00:00.000Z", "info", None, "a")])
+        .unwrap();
+    let first = w.name.clone();
+
+    // 运行时把上限调小, 下一次写入立即按新上限换新文件
+    tx.send_replace(conf(10));
+    w.append_batch(&[msg("2026-11-22T00:00:00.000Z", "info", None, "b")])
+        .unwrap();
+    assert_ne!(w.name, first);
 }
 
 #[test]

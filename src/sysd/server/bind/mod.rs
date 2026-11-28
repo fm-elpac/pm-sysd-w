@@ -24,7 +24,7 @@ pub fn bind(
     let listener = SysdListener::bind(&transport, acl, limit.ipc()).map_err(|e| {
         SysdError::Msg(
             t!(
-                "sysd.instance_bind",
+                "sysd.err_instance_bind",
                 name = instance.name(),
                 transport = transport,
                 err = e
@@ -41,7 +41,7 @@ pub fn bind(
                 |e| {
                     SysdError::Msg(
                         t!(
-                            "sysd.instance_bind",
+                            "sysd.err_instance_bind",
                             name = instance.name(),
                             transport = ro_transport,
                             err = e

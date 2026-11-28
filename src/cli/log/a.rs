@@ -45,7 +45,7 @@ pub fn parse_args(a: &[String]) -> Result<Args, LogError> {
                     i += 1;
                     let v = a
                         .get(i)
-                        .ok_or_else(|| LogError::Msg(t!("cli.log.u_needs_unit").to_string()))?;
+                        .ok_or_else(|| LogError::Msg(t!("cli.log.err_u_needs_unit").to_string()))?;
                     unit = Some(complete_unit(v));
                 }
             }
@@ -53,7 +53,7 @@ pub fn parse_args(a: &[String]) -> Result<Args, LogError> {
                 i += 1;
                 let v = a
                     .get(i)
-                    .ok_or_else(|| LogError::Msg(t!("cli.log.u_needs_unit").to_string()))?;
+                    .ok_or_else(|| LogError::Msg(t!("cli.log.err_u_needs_unit").to_string()))?;
                 unit = Some(complete_unit(v));
             }
             "-h" | "--help" => {}
@@ -72,16 +72,16 @@ pub fn parse_args(a: &[String]) -> Result<Args, LogError> {
                     i += 1;
                     let v = a
                         .get(i)
-                        .ok_or_else(|| LogError::Msg(t!("cli.m_needs_name").to_string()))?;
+                        .ok_or_else(|| LogError::Msg(t!("cli.err_m_needs_name").to_string()))?;
                     set_instance(&mut instance, Instance::Machine(v.clone()))
                         .map_err(LogError::Msg)?;
                 } else if arg.starts_with('-') {
                     return Err(LogError::Msg(
-                        t!("cli.unknown_option", arg = arg).to_string(),
+                        t!("cli.err_unknown_option", arg = arg).to_string(),
                     ));
                 } else {
                     return Err(LogError::Msg(
-                        t!("cli.log.unexpected_argument", arg = arg).to_string(),
+                        t!("cli.err_unexpected_argument", arg = arg).to_string(),
                     ));
                 }
             }
@@ -90,11 +90,11 @@ pub fn parse_args(a: &[String]) -> Result<Args, LogError> {
     }
 
     if clean && unit.is_some() {
-        return Err(LogError::Msg(t!("cli.log.clean_no_unit").to_string()));
+        return Err(LogError::Msg(t!("cli.log.err_clean_no_unit").to_string()));
     }
 
     if query && (instance.is_some() || unit.is_some() || clean) {
-        return Err(LogError::Msg(t!("cli.log.query_no_args").to_string()));
+        return Err(LogError::Msg(t!("cli.log.err_query_no_args").to_string()));
     }
 
     Ok(Args {

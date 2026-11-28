@@ -34,16 +34,16 @@ pub struct ReloadR {
     pub me: UnitSME,
 }
 
-/// 加载器抽象: 读取配置与数据库状态, 返回完整加载结果.
+/// 加载器返回的 boxed future 类型.
 ///
-/// `async fn` 在 trait 中不是 dyn-compatible, 因此这里返回 boxed future,
+/// `async fn` 在 trait 中不是 dyn-compatible, 因此用此别名返回 boxed future,
 /// 以支持 `Box<dyn Reloader>`.
+pub type ReloadFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(ReloadR, DbClient), SysdError>> + Send + 'a>>;
+
+/// 加载器抽象: 读取配置与数据库状态, 返回完整加载结果
 pub trait Reloader: Send + Sync {
-    fn reload<'a>(
-        &'a self,
-        db: Option<DbClient>,
-        conf_path: &'a str,
-    ) -> Pin<Box<dyn Future<Output = Result<(ReloadR, DbClient), SysdError>> + Send + 'a>>;
+    fn reload<'a>(&'a self, db: Option<DbClient>, conf_path: &'a str) -> ReloadFuture<'a>;
 }
 
 /// 读取数据库中的 mask / enable 状态, 组装为 [`ReloadR`].

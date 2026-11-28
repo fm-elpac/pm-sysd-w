@@ -35,7 +35,7 @@ impl fmt::Display for PaError {
             Self::IpcNotFound(m) => write!(f, "pa: {}", m),
             Self::IpcPermission(m) => write!(f, "pa: {}", m),
             Self::Io(m) => write!(f, "pa: {}", m),
-            Self::Eof => write!(f, "pa: {}", t!("pa.connection_closed")),
+            Self::Eof => write!(f, "pa: {}", t!("pa.err_connection_closed")),
             Self::TooLong(m) => write!(f, "pa: {}", m),
             Self::Timeout(m) => write!(f, "pa: {}", m),
             Self::Msg(m) => write!(f, "{}", m),

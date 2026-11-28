@@ -20,5 +20,5 @@ mod text;
 pub use acl::PipeAcl;
 pub use error::PwError;
 pub use ipc::{ClientStream, Listener, ServerStream, connect, exists};
-pub use proc::{soft_reboot, spawn_flags};
+pub use proc::{soft_reboot, spawn_flags, taskkill};
 pub use text::TextDecoder;

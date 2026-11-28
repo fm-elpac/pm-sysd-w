@@ -1,5 +1,10 @@
-//! 启动 / 退出 相关封装.
+//! 启动 / 退出相关封装
 
+use std::time::Duration;
+
+use log::debug;
+#[cfg(windows)]
+use log::error;
 use tokio::sync::mpsc;
 
 #[cfg(target_os = "linux")]
@@ -10,15 +15,11 @@ use tokio::signal::unix::{SignalKind, signal};
 #[cfg(target_os = "windows")]
 use tokio::signal::ctrl_c;
 
-#[cfg(target_os = "linux")]
-use crate::p_u as p;
-
+use super::{PaError, p};
 #[cfg(target_os = "windows")]
-use crate::p_w as p;
+use crate::p_w::service;
 
-use super::PaError;
-
-/// 重启自身 (soft-reboot): 使用相同命令行参数重新运行当前程序.
+/// 重启自身 (soft-reboot): 使用相同命令行参数重新运行当前程序
 pub fn soft_reboot(args: &[String]) -> Result<(), PaError> {
     p::soft_reboot(args).map_err(PaError::from)
 }
@@ -38,6 +39,50 @@ pub fn self_service_name() -> Option<&'static str> {
     #[cfg(not(target_os = "windows"))]
     {
         None
+    }
+}
+
+/// 设置 SCM preshutdown 超时.
+///
+/// Linux 仅输出 debug 日志. Windows 设置失败时记录错误, 不影响继续启动.
+pub fn set_shutdown_timeout(timeout: Duration) {
+    debug!("SCM shutdown timeout: {} ms", timeout.as_millis());
+
+    #[cfg(windows)]
+    if let Err(e) = service::set_shutdown_timeout(timeout) {
+        error!("{}", t!("pa.err_set_shutdown_timeout", err = e));
+    }
+}
+
+/// init 需要上报的具体状态
+pub enum InitReport {
+    /// 核心初始化完成, 服务正在运行
+    Running,
+    /// 已开始优雅退出, 服务正在停止
+    StopPending,
+}
+
+/// 报告 init 服务状态.
+///
+/// Linux 仅输出 debug 日志. Windows 仅在 SCM 服务模式下实际上报.
+pub fn init_report(report: InitReport) {
+    match report {
+        InitReport::Running => {
+            debug!("SCM report: SERVICE_RUNNING");
+
+            #[cfg(windows)]
+            if service::is_service() {
+                service::report_running();
+            }
+        }
+        InitReport::StopPending => {
+            debug!("SCM report: SERVICE_STOP_PENDING");
+
+            #[cfg(windows)]
+            if service::is_service() {
+                service::report_stop_pending();
+            }
+        }
     }
 }
 
@@ -65,8 +110,8 @@ pub fn spawn_signal_watch(tx: mpsc::Sender<()>) {
 
     #[cfg(windows)]
     {
-        let service = p::service::is_service();
-        let stop = p::service::stop_event();
+        let service = service::is_service();
+        let stop = service::stop_event();
 
         tokio::spawn(async move {
             if service {

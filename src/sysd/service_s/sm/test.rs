@@ -7,7 +7,7 @@ use crate::{
 };
 
 use super::super::proc::{SpawnSpec, SubProcInfo, SubProcKind, SubProcMI, SubProcMO, SubProcName};
-use super::{Sm, SmInput, SmOutput, TimerKind};
+use super::{ServiceExitCause, Sm, SmInput, SmOutput, TimerKind};
 
 /// 按 `类别.序号` 文本构造 SubProc 名称 (仅测试使用)
 fn sub(name: &str) -> SubProcName {
@@ -22,7 +22,7 @@ fn sub(name: &str) -> SubProcName {
 }
 
 /// 构造一个最小可用的 service unit 配置
-fn test_unit(restart: RestartPolicy) -> Unit {
+fn test_unit() -> Unit {
     Unit {
         name: "t.service".to_string(),
         unit_type: UnitType::Service,
@@ -36,7 +36,7 @@ fn test_unit(restart: RestartPolicy) -> Unit {
             exec_start: vec![vec!["true".to_string()]],
             exec_stop: Vec::new(),
             exec_reload: Vec::new(),
-            restart,
+            restart: RestartPolicy::No,
             restart_sec: 1,
             timeout_start_sec: 90,
             timeout_stop_sec: 90,
@@ -77,7 +77,7 @@ fn exited(name: &str, success: bool, code: Option<i32>) -> SubProcInfo {
 
 #[test]
 fn start_and_child_exit_no_restart() {
-    let mut a = Sm::new(test_unit(RestartPolicy::No));
+    let mut a = Sm::new(test_unit());
 
     let actions = a.t(SmInput::Cmd(ServiceOp::Start));
     assert!(matches!(
@@ -101,11 +101,12 @@ fn start_and_child_exit_no_restart() {
 }
 
 #[test]
-fn child_exit_failure_schedules_restart() {
-    let mut a = Sm::new(test_unit(RestartPolicy::OnFailure));
+fn child_exit_failure_reports_natural_cause() {
+    let mut a = Sm::new(test_unit());
     a.t(SmInput::Cmd(ServiceOp::Start));
     a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
 
+    // 进程失败退出: 状态机只上报退出原因, 是否重启由 ServiceRestart 决定
     let actions = a.t(SmInput::SubProc(SubProcMO::Exited(exited(
         "start.0",
         false,
@@ -113,8 +114,8 @@ fn child_exit_failure_schedules_restart() {
     ))));
     assert!(matches!(
         actions.as_slice(),
-        [SmOutput::ScheduleTimer {
-            kind: TimerKind::Restart,
+        [SmOutput::RequestExit {
+            cause: ServiceExitCause::Natural { success: false },
             ..
         }]
     ));
@@ -122,7 +123,7 @@ fn child_exit_failure_schedules_restart() {
 
 #[test]
 fn stop_terminates_main() {
-    let mut a = Sm::new(test_unit(RestartPolicy::No));
+    let mut a = Sm::new(test_unit());
     a.t(SmInput::Cmd(ServiceOp::Start));
     a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
 
@@ -154,7 +155,7 @@ fn stop_terminates_main() {
 
 #[test]
 fn stop_runs_exec_stop_before_terminate() {
-    let mut conf = test_unit(RestartPolicy::No);
+    let mut conf = test_unit();
     conf.service.exec_stop = vec![vec!["true".to_string()]];
     let mut a = Sm::new(conf);
     a.t(SmInput::Cmd(ServiceOp::Start));
@@ -198,7 +199,7 @@ fn stop_runs_exec_stop_before_terminate() {
 
 #[test]
 fn oneshot_runs_multiple_exec_start() {
-    let mut conf = test_unit(RestartPolicy::No);
+    let mut conf = test_unit();
     conf.service.service_type = ServiceType::Oneshot;
     conf.service.exec_start = vec![vec!["true".to_string()], vec!["true".to_string()]];
     let mut a = Sm::new(conf);
@@ -245,7 +246,7 @@ fn oneshot_runs_multiple_exec_start() {
 
 #[test]
 fn reload_runs_multiple_exec_reload() {
-    let mut conf = test_unit(RestartPolicy::No);
+    let mut conf = test_unit();
     conf.service.exec_reload = vec![vec!["true".to_string()], vec!["true".to_string()]];
     let mut a = Sm::new(conf);
     a.t(SmInput::Cmd(ServiceOp::Start));
@@ -286,8 +287,75 @@ fn reload_runs_multiple_exec_reload() {
 }
 
 #[test]
+fn stale_reload_timer_does_not_kill_next_reload() {
+    let mut conf = test_unit();
+    conf.service.exec_reload = vec![vec!["true".to_string()]];
+    let mut a = Sm::new(conf);
+    a.t(SmInput::Cmd(ServiceOp::Start));
+    a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
+
+    // 第一次 reload: 定时器代数 0
+    let actions = a.t(SmInput::Cmd(ServiceOp::Reload));
+    assert!(matches!(
+        actions.as_slice(),
+        [
+            SmOutput::ScheduleTimer {
+                kind: TimerKind::Start,
+                generation: 0,
+                ..
+            },
+            SmOutput::SpawnSubProc(SpawnSpec { name, .. }),
+            SmOutput::DeferCmd
+        ] if name == &sub("reload.0")
+    ));
+    a.t(SmInput::SubProc(SubProcMO::Started(started("reload.0"))));
+    a.t(SmInput::SubProc(SubProcMO::Exited(exited(
+        "reload.0",
+        true,
+        Some(0),
+    ))));
+
+    // 第二次 reload: 定时器代数 1
+    let actions = a.t(SmInput::Cmd(ServiceOp::Reload));
+    assert!(matches!(
+        actions.as_slice(),
+        [
+            SmOutput::ScheduleTimer {
+                kind: TimerKind::Start,
+                generation: 1,
+                ..
+            },
+            SmOutput::SpawnSubProc(SpawnSpec { name, .. }),
+            SmOutput::DeferCmd
+        ] if name == &sub("reload.0")
+    ));
+    a.t(SmInput::SubProc(SubProcMO::Started(started("reload.0"))));
+
+    // 第一次 reload 的旧超时事件不能终止第二次 reload
+    let actions = a.t(SmInput::Timer {
+        kind: TimerKind::Start,
+        generation: 0,
+    });
+    assert!(actions.is_empty(), "unexpected actions: {:?}", actions);
+    assert_eq!(query(&a), (UnitSta::Reloading, ServiceSta::Reload));
+
+    // 当前代数的超时才有效
+    let actions = a.t(SmInput::Timer {
+        kind: TimerKind::Start,
+        generation: 1,
+    });
+    assert!(matches!(
+        actions.as_slice(),
+        [SmOutput::SubProc {
+            name,
+            cmd: SubProcMI::Kill
+        }] if name == &sub("reload.0")
+    ));
+}
+
+#[test]
 fn duplicate_start_is_rejected() {
-    let mut a = Sm::new(test_unit(RestartPolicy::No));
+    let mut a = Sm::new(test_unit());
     let actions = a.t(SmInput::Cmd(ServiceOp::Start));
     assert!(matches!(
         actions.as_slice(),
@@ -308,7 +376,7 @@ fn duplicate_start_is_rejected() {
 
 #[test]
 fn stop_preempts_start() {
-    let mut a = Sm::new(test_unit(RestartPolicy::No));
+    let mut a = Sm::new(test_unit());
     a.t(SmInput::Cmd(ServiceOp::Start));
 
     // start.0 尚未回报 Started, stop 直接中断启动
@@ -350,52 +418,8 @@ fn stop_preempts_start() {
 }
 
 #[test]
-fn restart_preempts_start() {
-    let mut a = Sm::new(test_unit(RestartPolicy::No));
-    a.t(SmInput::Cmd(ServiceOp::Start));
-
-    let actions = a.t(SmInput::Cmd(ServiceOp::Restart));
-    assert!(matches!(
-        actions.as_slice(),
-        [
-            SmOutput::ReplyPending(Err(_)),
-            SmOutput::ScheduleTimer { kind: TimerKind::Stop, .. },
-            SmOutput::SubProc {
-                name,
-                cmd: SubProcMI::Term
-            },
-            SmOutput::DeferCmd
-        ] if name == &sub("start.0")
-    ));
-
-    // 停止完成后自动重新启动, restart 命令继续等待启动完成
-    let actions = a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
-    assert!(matches!(
-        actions.as_slice(),
-        [SmOutput::SubProc {
-            name,
-            cmd: SubProcMI::Term
-        }] if name == &sub("start.0")
-    ));
-
-    let actions = a.t(SmInput::SubProc(SubProcMO::Exited(exited(
-        "start.0", false, None,
-    ))));
-    assert!(matches!(
-        actions.as_slice(),
-        [
-            SmOutput::CancelTimer(TimerKind::Stop),
-            SmOutput::SpawnSubProc(SpawnSpec { name, .. })
-        ] if name == &sub("start.0")
-    ));
-
-    let actions = a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
-    assert!(matches!(actions.as_slice(), [SmOutput::ReplyOp(Ok(()))]));
-}
-
-#[test]
 fn kill_preempts_stop() {
-    let mut a = Sm::new(test_unit(RestartPolicy::No));
+    let mut a = Sm::new(test_unit());
     a.t(SmInput::Cmd(ServiceOp::Start));
     a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
     a.t(SmInput::Cmd(ServiceOp::Stop));
@@ -428,7 +452,7 @@ fn kill_preempts_stop() {
 
 #[test]
 fn low_priority_is_rejected_while_stopping() {
-    let mut a = Sm::new(test_unit(RestartPolicy::No));
+    let mut a = Sm::new(test_unit());
     a.t(SmInput::Cmd(ServiceOp::Start));
     a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
     a.t(SmInput::Cmd(ServiceOp::Stop));
@@ -439,7 +463,7 @@ fn low_priority_is_rejected_while_stopping() {
 
 #[test]
 fn reload_rejected_during_start() {
-    let mut conf = test_unit(RestartPolicy::No);
+    let mut conf = test_unit();
     conf.service.service_type = ServiceType::Oneshot;
     conf.service.exec_reload = vec![vec!["true".to_string()]];
     let mut a = Sm::new(conf);
@@ -452,7 +476,7 @@ fn reload_rejected_during_start() {
 
 #[test]
 fn stop_preempts_reload() {
-    let mut conf = test_unit(RestartPolicy::No);
+    let mut conf = test_unit();
     conf.service.exec_reload = vec![vec!["true".to_string()]];
     let mut a = Sm::new(conf);
     a.t(SmInput::Cmd(ServiceOp::Start));
@@ -510,12 +534,15 @@ fn stop_preempts_reload() {
 
 #[test]
 fn stop_timeout_kills_main() {
-    let mut a = Sm::new(test_unit(RestartPolicy::No));
+    let mut a = Sm::new(test_unit());
     a.t(SmInput::Cmd(ServiceOp::Start));
     a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
     a.t(SmInput::Cmd(ServiceOp::Stop));
 
-    let actions = a.t(SmInput::Timer(TimerKind::Stop));
+    let actions = a.t(SmInput::Timer {
+        kind: TimerKind::Stop,
+        generation: 0,
+    });
     assert!(matches!(
         actions.as_slice(),
         [SmOutput::SubProc {
@@ -545,7 +572,7 @@ fn query(a: &Sm) -> (UnitSta, ServiceSta) {
 
 #[test]
 fn natural_exit_runs_exec_stop() {
-    let mut conf = test_unit(RestartPolicy::No);
+    let mut conf = test_unit();
     conf.service.exec_stop = vec![vec!["true".to_string()]];
     let mut a = Sm::new(conf);
     a.t(SmInput::Cmd(ServiceOp::Start));
@@ -582,14 +609,14 @@ fn natural_exit_runs_exec_stop() {
         actions.as_slice(),
         [
             SmOutput::CancelTimer(TimerKind::Stop),
-            SmOutput::RequestExit { status }
-        ] if !status.failed
+            SmOutput::RequestExit { status, .. }
+        ] if status.active != UnitSta::Failed
     ));
 }
 
 #[test]
 fn oneshot_success_runs_exec_stop() {
-    let mut conf = test_unit(RestartPolicy::No);
+    let mut conf = test_unit();
     conf.service.service_type = ServiceType::Oneshot;
     conf.service.exec_stop = vec![vec!["true".to_string()]];
     let mut a = Sm::new(conf);
@@ -621,14 +648,14 @@ fn oneshot_success_runs_exec_stop() {
         [
             SmOutput::CancelTimer(TimerKind::Stop),
             SmOutput::ReplyOp(Ok(())),
-            SmOutput::RequestExit { status }
-        ] if !status.failed
+            SmOutput::RequestExit { status, .. }
+        ] if status.active != UnitSta::Failed
     ));
 }
 
 #[test]
 fn natural_exit_failure_skips_exec_stop() {
-    let mut conf = test_unit(RestartPolicy::No);
+    let mut conf = test_unit();
     conf.service.exec_stop = vec![vec!["true".to_string()]];
     let mut a = Sm::new(conf);
     a.t(SmInput::Cmd(ServiceOp::Start));
@@ -642,19 +669,19 @@ fn natural_exit_failure_skips_exec_stop() {
     ))));
     assert!(matches!(
         actions.as_slice(),
-        [SmOutput::RequestExit { status }] if status.failed
+        [SmOutput::RequestExit { status, .. }] if status.active == UnitSta::Failed
     ));
 }
 
 #[test]
-fn remain_after_exit_not_restarted() {
-    let mut conf = test_unit(RestartPolicy::Always);
+fn remain_after_exit_stays_active() {
+    let mut conf = test_unit();
     conf.service.remain_after_exit = true;
     let mut a = Sm::new(conf);
     a.t(SmInput::Cmd(ServiceOp::Start));
     a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
 
-    // 保持 active (exited): 与 systemd 一致, 不因 Restart=always 自动重启
+    // 保持 active (exited): ServiceS 常驻, 不上报退出, 是否重启由 ServiceRestart 决定
     let actions = a.t(SmInput::SubProc(SubProcMO::Exited(exited(
         "start.0",
         true,
@@ -672,7 +699,7 @@ fn remain_after_exit_not_restarted() {
 
 #[test]
 fn stop_during_start_skips_exec_stop() {
-    let mut conf = test_unit(RestartPolicy::No);
+    let mut conf = test_unit();
     conf.service.service_type = ServiceType::Oneshot;
     conf.service.exec_stop = vec![vec!["true".to_string()]];
     let mut a = Sm::new(conf);
@@ -710,7 +737,7 @@ fn stop_during_start_skips_exec_stop() {
 
 #[test]
 fn exec_stop_failure_marks_failed() {
-    let mut conf = test_unit(RestartPolicy::No);
+    let mut conf = test_unit();
     conf.service.exec_stop = vec![vec!["true".to_string()], vec!["true".to_string()]];
     let mut a = Sm::new(conf);
     a.t(SmInput::Cmd(ServiceOp::Start));
@@ -748,18 +775,21 @@ fn exec_stop_failure_marks_failed() {
         [
             SmOutput::CancelTimer(TimerKind::Stop),
             SmOutput::ReplyOp(Ok(())),
-            SmOutput::RequestExit { status }
-        ] if status.failed
+            SmOutput::RequestExit { status, .. }
+        ] if status.active == UnitSta::Failed
     ));
 }
 
 #[test]
 fn stop_timeout_marks_failed() {
-    let mut a = Sm::new(test_unit(RestartPolicy::No));
+    let mut a = Sm::new(test_unit());
     a.t(SmInput::Cmd(ServiceOp::Start));
     a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
     a.t(SmInput::Cmd(ServiceOp::Stop));
-    a.t(SmInput::Timer(TimerKind::Stop));
+    a.t(SmInput::Timer {
+        kind: TimerKind::Stop,
+        generation: 0,
+    });
 
     let actions = a.t(SmInput::SubProc(SubProcMO::Exited(exited(
         "start.0", false, None,
@@ -768,52 +798,17 @@ fn stop_timeout_marks_failed() {
         actions.as_slice(),
         [
             SmOutput::ReplyOp(Ok(())),
-            SmOutput::RequestExit { status }
-        ] if status.failed
+            SmOutput::RequestExit { status, .. }
+        ] if status.active == UnitSta::Failed
     ));
 }
 
 #[test]
-fn start_limit_hit_sets_failed() {
-    let mut conf = test_unit(RestartPolicy::Always);
-    conf.start_limit_interval_sec = 60;
-    conf.start_limit_burst = 2;
-    let mut a = Sm::new(conf);
-    a.t(SmInput::Cmd(ServiceOp::Start));
-    a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
-
-    // 正常退出 -> 自动重启排队 (记第 2 次启动尝试)
-    let actions = a.t(SmInput::SubProc(SubProcMO::Exited(exited(
-        "start.0",
-        true,
-        Some(0),
-    ))));
-    assert!(matches!(
-        actions.as_slice(),
-        [SmOutput::ScheduleTimer {
-            kind: TimerKind::Restart,
-            ..
-        }]
-    ));
-
-    // 排队期间手动 start: 命中限流, 单元进入 failed
-    let actions = a.t(SmInput::Cmd(ServiceOp::Start));
-    assert!(matches!(
-        actions.as_slice(),
-        [
-            SmOutput::ReplyCmd(Err(_)),
-            SmOutput::CancelTimer(TimerKind::Restart),
-            SmOutput::RequestExit { status }
-        ] if status.failed
-    ));
-}
-
-#[test]
-fn spawn_failure_follows_restart_policy() {
-    let mut a = Sm::new(test_unit(RestartPolicy::OnFailure));
+fn spawn_failure_reports_natural_cause() {
+    let mut a = Sm::new(test_unit());
     a.t(SmInput::Cmd(ServiceOp::Start));
 
-    // 进程无法启动: 与 systemd 一致, 按失败处理并遵守 Restart
+    // 进程无法启动: 按失败处理并上报自然退出 (失败) 原因
     let actions = a.t(SmInput::SubProcSpawnFailed {
         name: sub("start.0"),
         err: SysdError::Failed("boom".to_string()),
@@ -822,8 +817,8 @@ fn spawn_failure_follows_restart_policy() {
         actions.as_slice(),
         [
             SmOutput::ReplyOp(Err(_)),
-            SmOutput::ScheduleTimer {
-                kind: TimerKind::Restart,
+            SmOutput::RequestExit {
+                cause: ServiceExitCause::Natural { success: false },
                 ..
             }
         ]
@@ -832,7 +827,7 @@ fn spawn_failure_follows_restart_policy() {
 
 #[test]
 fn reload_preempted_by_stop_runs_exec_stop() {
-    let mut conf = test_unit(RestartPolicy::No);
+    let mut conf = test_unit();
     conf.service.remain_after_exit = true;
     conf.service.exec_stop = vec![vec!["true".to_string()]];
     conf.service.exec_reload = vec![vec!["true".to_string()]];
@@ -875,39 +870,8 @@ fn reload_preempted_by_stop_runs_exec_stop() {
 }
 
 #[test]
-fn try_restart_during_reload() {
-    let mut conf = test_unit(RestartPolicy::No);
-    conf.service.exec_reload = vec![vec!["true".to_string()]];
-    let mut a = Sm::new(conf);
-    a.t(SmInput::Cmd(ServiceOp::Start));
-    a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
-    a.t(SmInput::Cmd(ServiceOp::Reload));
-    a.t(SmInput::SubProc(SubProcMO::Started(started("reload.0"))));
-
-    // reload 期间单元仍算 active: try-restart 会真的重启
-    let actions = a.t(SmInput::Cmd(ServiceOp::TryRestart));
-    assert!(matches!(
-        actions.as_slice(),
-        [
-            SmOutput::ReplyPending(Err(_)),
-            SmOutput::CancelTimer(TimerKind::Start),
-            SmOutput::SubProc {
-                name,
-                cmd: SubProcMI::Kill
-            },
-            SmOutput::ScheduleTimer { kind: TimerKind::Stop, .. },
-            SmOutput::SubProc {
-                name: main,
-                cmd: SubProcMI::Term
-            },
-            SmOutput::DeferCmd
-        ] if name == &sub("reload.0") && main == &sub("start.0")
-    ));
-}
-
-#[test]
 fn command_after_exit_is_rejected() {
-    let mut a = Sm::new(test_unit(RestartPolicy::No));
+    let mut a = Sm::new(test_unit());
     a.t(SmInput::Cmd(ServiceOp::Start));
     a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
     let actions = a.t(SmInput::SubProc(SubProcMO::Exited(exited(
@@ -926,7 +890,7 @@ fn command_after_exit_is_rejected() {
 
 #[test]
 fn stop_during_natural_exit_is_adopted() {
-    let mut conf = test_unit(RestartPolicy::Always);
+    let mut conf = test_unit();
     conf.service.exec_stop = vec![vec!["true".to_string()]];
     let mut a = Sm::new(conf);
     a.t(SmInput::Cmd(ServiceOp::Start));
@@ -954,20 +918,20 @@ fn stop_during_natural_exit_is_adopted() {
         [
             SmOutput::CancelTimer(TimerKind::Stop),
             SmOutput::ReplyOp(Ok(())),
-            SmOutput::RequestExit { status }
-        ] if !status.failed
+            SmOutput::RequestExit { status, .. }
+        ] if status.active != UnitSta::Failed
     ));
 }
 
 #[test]
-fn natural_exit_with_restart_runs_exec_stop_first() {
-    let mut conf = test_unit(RestartPolicy::Always);
+fn natural_exit_runs_exec_stop_before_dead() {
+    let mut conf = test_unit();
     conf.service.exec_stop = vec![vec!["true".to_string()]];
     let mut a = Sm::new(conf);
     a.t(SmInput::Cmd(ServiceOp::Start));
     a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
 
-    // 与 systemd 一致: 自动重启前先执行 ExecStop
+    // 与 systemd 一致: 自然退出或自动重启前先执行 ExecStop
     let actions = a.t(SmInput::SubProc(SubProcMO::Exited(exited(
         "start.0",
         true,
@@ -981,7 +945,7 @@ fn natural_exit_with_restart_runs_exec_stop_first() {
         ] if name == &sub("stop.0")
     ));
 
-    // ExecStop 完成 -> 排队自动重启
+    // ExecStop 完成 -> 进入终态并上报自然退出原因
     let actions = a.t(SmInput::SubProc(SubProcMO::Exited(exited(
         "stop.0",
         true,
@@ -991,8 +955,8 @@ fn natural_exit_with_restart_runs_exec_stop_first() {
         actions.as_slice(),
         [
             SmOutput::CancelTimer(TimerKind::Stop),
-            SmOutput::ScheduleTimer {
-                kind: TimerKind::Restart,
+            SmOutput::RequestExit {
+                cause: ServiceExitCause::Natural { success: true },
                 ..
             }
         ]
@@ -1001,7 +965,7 @@ fn natural_exit_with_restart_runs_exec_stop_first() {
 
 #[test]
 fn spawn_spec_contains_process_options() {
-    let mut conf = test_unit(RestartPolicy::No);
+    let mut conf = test_unit();
     conf.service.working_directory = Some("/tmp".to_string());
     conf.service.environment = vec![("K".to_string(), "V".to_string())];
     conf.win.create_no_window = true;
@@ -1021,7 +985,7 @@ fn spawn_spec_contains_process_options() {
 
 #[test]
 fn wait_failed_marks_service_failed() {
-    let mut a = Sm::new(test_unit(RestartPolicy::No));
+    let mut a = Sm::new(test_unit());
     a.t(SmInput::Cmd(ServiceOp::Start));
     a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
 
@@ -1033,7 +997,82 @@ fn wait_failed_marks_service_failed() {
     }));
     assert!(matches!(
         actions.as_slice(),
-        [SmOutput::RequestExit { status }]
-            if status.failed && status.exit_status.is_none()
+        [SmOutput::RequestExit { status, .. }]
+            if status.active == UnitSta::Failed && status.exit_status.is_none()
     ));
+}
+
+#[test]
+fn stop_control_failure_finishes_stop() {
+    let mut a = Sm::new(test_unit());
+    a.t(SmInput::Cmd(ServiceOp::Start));
+    a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
+    a.t(SmInput::Cmd(ServiceOp::Stop));
+
+    let actions = a.t(SmInput::SubProcControlFailed {
+        name: sub("start.0"),
+        err: SysdError::Failed("kill failed".to_string()),
+    });
+    assert!(matches!(
+        actions.as_slice(),
+        [
+            SmOutput::CancelTimer(TimerKind::Stop),
+            SmOutput::ReplyOp(Ok(())),
+            SmOutput::RequestExit {
+                status,
+                cause: ServiceExitCause::Stopped
+            }
+        ] if status.active == UnitSta::Failed
+    ));
+}
+
+#[test]
+fn start_timeout_control_failure_finishes_start() {
+    let mut conf = test_unit();
+    conf.service.service_type = ServiceType::Oneshot;
+    conf.service.timeout_start_sec = 1;
+    let mut a = Sm::new(conf);
+    a.t(SmInput::Cmd(ServiceOp::Start));
+    a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
+    a.t(SmInput::Timer {
+        kind: TimerKind::Start,
+        generation: 0,
+    });
+
+    let actions = a.t(SmInput::SubProcControlFailed {
+        name: sub("start.0"),
+        err: SysdError::Failed("kill failed".to_string()),
+    });
+    assert!(matches!(
+        actions.as_slice(),
+        [
+            SmOutput::ReplyOp(Err(_)),
+            SmOutput::RequestExit {
+                status,
+                cause: ServiceExitCause::Natural { success: false }
+            }
+        ] if status.active == UnitSta::Failed
+    ));
+}
+
+#[test]
+fn reload_control_failure_replies_error() {
+    let mut conf = test_unit();
+    conf.service.exec_reload = vec![vec!["true".to_string()]];
+    let mut a = Sm::new(conf);
+    a.t(SmInput::Cmd(ServiceOp::Start));
+    a.t(SmInput::SubProc(SubProcMO::Started(started("start.0"))));
+    a.t(SmInput::Cmd(ServiceOp::Reload));
+    a.t(SmInput::SubProc(SubProcMO::Started(started("reload.0"))));
+    a.t(SmInput::Timer {
+        kind: TimerKind::Start,
+        generation: 0,
+    });
+
+    let actions = a.t(SmInput::SubProcControlFailed {
+        name: sub("reload.0"),
+        err: SysdError::Failed("kill failed".to_string()),
+    });
+    assert!(matches!(actions.as_slice(), [SmOutput::ReplyOp(Err(_))]));
+    assert_eq!(query(&a), (UnitSta::Active, ServiceSta::Running));
 }

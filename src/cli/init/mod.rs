@@ -30,7 +30,7 @@ use crate::{
 use crate::p_w::{
     PwError,
     console::adjust_console,
-    service::{SERVICE_NAME, StopEvent, run_dispatcher},
+    service::{SERVICE_NAME, ServiceExit, StopEvent, run_dispatcher},
 };
 
 #[cfg(target_os = "windows")]
@@ -67,14 +67,24 @@ pub fn main(a: Vec<String>, print_version: fn()) -> Result<(), ExitCode> {
         }
     }
 
-    run_normal(&a, print_version, true)
+    match run_normal(&a, print_version)? {
+        Shutdown::Exit => Ok(()),
+        // soft-reboot 在全部清理工作完成后用相同参数重启自身
+        Shutdown::SoftReboot => match soft_reboot(&a) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                eprintln!("{}", e);
+                Err(ExitCode::FAILURE)
+            }
+        },
+    }
 }
 
 /// 常规运行流程 (命令行模式与服务模式共用).
 ///
-/// `soft_reboot_ok` 为 true 时, `Shutdown::SoftReboot` 会重启自身.
-/// 服务模式下传 false, 避免服务进程自行 fork 新进程.
-fn run_normal(a: &[String], print_version: fn(), soft_reboot_ok: bool) -> Result<(), ExitCode> {
+/// 返回主循环结束方式 (`Shutdown`), 由调用方决定如何退出:
+/// 命令行模式自行重启进程 (soft-reboot), 服务模式交由 SCM 处理.
+fn run_normal(a: &[String], print_version: fn()) -> Result<Shutdown, ExitCode> {
     // 控制台自适应: 非控制台启动时断开自动分配的控制台, 避免黑窗口
     #[cfg(target_os = "windows")]
     adjust_console();
@@ -83,7 +93,7 @@ fn run_normal(a: &[String], print_version: fn(), soft_reboot_ok: bool) -> Result
 
     if a.iter().any(|s| s == "-h" || s == "--help") {
         print_help();
-        return Ok(());
+        return Ok(Shutdown::Exit);
     }
 
     let args = match parse_args(a) {
@@ -102,26 +112,12 @@ fn run_normal(a: &[String], print_version: fn(), soft_reboot_ok: bool) -> Result
         }
     };
 
-    let shutdown = match rt.block_on(run(args.instance, args.conf, print_version, limit)) {
-        Ok(s) => s,
+    match rt.block_on(run(args.instance, args.conf, print_version, limit)) {
+        Ok(s) => Ok(s),
         Err(e) => {
             eprintln!("{}", e);
-            return Err(ExitCode::FAILURE);
+            Err(ExitCode::FAILURE)
         }
-    };
-
-    // soft-reboot 在全部清理工作完成后用相同参数重启自身
-    match shutdown {
-        Shutdown::Exit => Ok(()),
-        Shutdown::SoftReboot if soft_reboot_ok => match soft_reboot(a) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                eprintln!("{}", e);
-                Err(ExitCode::FAILURE)
-            }
-        },
-        // 服务模式下不重启自身, 按正常退出处理
-        Shutdown::SoftReboot => Ok(()),
     }
 }
 
@@ -137,17 +133,22 @@ fn run_as_service(print_version: fn()) -> Result<bool, PwError> {
 
 /// Windows: 服务主体回调.
 ///
-/// 服务模式与命令行模式共用 [`run_normal`], 仅禁用 soft-reboot.
+/// 服务模式下由 SCM 决定何时重启, 不在进程内自行 fork:
+/// soft-reboot 不上报 `SERVICE_STOPPED` 直接退出, 由 SCM 重新拉起.
+/// exit (含 SCM 发起的停止) 上报 `SERVICE_STOPPED`, 不会重启.
 #[cfg(target_os = "windows")]
-fn service_body(_stop: &'static StopEvent) -> Result<(), String> {
+fn service_body(_stop: &'static StopEvent) -> Result<ServiceExit, String> {
     let a: Vec<String> = env::args().skip(1).collect();
 
     let print_version = *PRINT_VERSION
         .get()
         .expect("print_version must be initialized before service dispatch");
 
-    run_normal(&a, print_version, false)
-        .map_err(|code| t!("cli.init.service_run_failed", code = code : {:?}).to_string())
+    match run_normal(&a, print_version) {
+        Ok(Shutdown::Exit) => Ok(ServiceExit::Stopped),
+        Ok(Shutdown::SoftReboot) => Ok(ServiceExit::Restart),
+        Err(code) => Err(t!("cli.init.err_service_run_failed", code = code : {:?}).to_string()),
+    }
 }
 
 /// pm-sysd-init --reload 命令行入口.
@@ -156,7 +157,7 @@ fn service_body(_stop: &'static StopEvent) -> Result<(), String> {
 /// 调用 pm-tc 加载配置, 把结果 JSON 写入 stdout 后退出.
 pub fn main_reload(a: &[String]) -> Result<(), ExitCode> {
     if a.len() != 1 || a[0] != "--reload" {
-        eprintln!("{}", t!("cli.init.reload_args"));
+        eprintln!("{}", t!("cli.init.err_reload_args"));
         return Err(ExitCode::FAILURE);
     }
 
@@ -187,19 +188,19 @@ fn parse_args(a: &[String]) -> Result<Args, InitError> {
             set_instance(&mut instance, Instance::User).map_err(InitError::Msg)?;
         } else if let Some(v) = arg.strip_prefix("--conf=") {
             if v.is_empty() {
-                return Err(InitError::Msg(t!("cli.init.conf_empty").to_string()));
+                return Err(InitError::Msg(t!("cli.init.err_conf_empty").to_string()));
             }
             conf = Some(v.to_string());
         } else {
             return Err(InitError::Msg(
-                t!("cli.init.unknown_argument", arg = arg).to_string(),
+                t!("cli.err_unexpected_argument", arg = arg).to_string(),
             ));
         }
     }
 
     let instance =
-        instance.ok_or_else(|| InitError::Msg(t!("cli.init.missing_instance").to_string()))?;
-    let conf = conf.ok_or_else(|| InitError::Msg(t!("cli.init.missing_conf").to_string()))?;
+        instance.ok_or_else(|| InitError::Msg(t!("cli.init.err_missing_instance").to_string()))?;
+    let conf = conf.ok_or_else(|| InitError::Msg(t!("cli.init.err_missing_conf").to_string()))?;
 
     Ok(Args { instance, conf })
 }
@@ -210,16 +211,18 @@ fn parse_args(a: &[String]) -> Result<Args, InitError> {
 /// 长度: 1..=100.
 fn check_machine(name: &str) -> Result<(), InitError> {
     if name.is_empty() {
-        return Err(InitError::Msg(t!("cli.init.machine_empty").to_string()));
+        return Err(InitError::Msg(t!("cli.init.err_machine_empty").to_string()));
     }
     if !name
         .chars()
         .all(|c| matches!(c, '0'..='9' | 'A'..='Z' | 'a'..='z' | '_' | '-'))
     {
-        return Err(InitError::Msg(t!("cli.init.machine_chars").to_string()));
+        return Err(InitError::Msg(t!("cli.init.err_machine_chars").to_string()));
     }
     if name.len() > 100 {
-        return Err(InitError::Msg(t!("cli.init.machine_too_long").to_string()));
+        return Err(InitError::Msg(
+            t!("cli.init.err_machine_too_long").to_string(),
+        ));
     }
     Ok(())
 }

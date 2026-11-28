@@ -79,7 +79,7 @@ impl fmt::Display for VersionMismatch {
                 f,
                 "{}",
                 t!(
-                    "jsonl.protocol_version_mismatch",
+                    "jsonl.err_protocol_version_mismatch",
                     local = local,
                     remote = remote
                 )
@@ -88,7 +88,7 @@ impl fmt::Display for VersionMismatch {
                 f,
                 "{}",
                 t!(
-                    "jsonl.software_version_mismatch",
+                    "jsonl.err_software_version_mismatch",
                     local = local,
                     remote = remote
                 )

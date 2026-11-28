@@ -1,8 +1,8 @@
-//! p_w 模块错误.
+//! p_w 模块错误
 
 use std::{error::Error, fmt};
 
-/// p_w 模块错误.
+/// p_w 模块错误
 #[derive(Debug, Clone)]
 pub enum PwError {
     /// IPC 错误

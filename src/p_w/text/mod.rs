@@ -179,7 +179,7 @@ fn utf8_status(data: &[u8]) -> Utf8Status {
 fn acp_decoder() -> Result<Decoder, PwError> {
     let cp = get_acp();
     let enc = codepage::to_encoding_no_replacement(cp)
-        .ok_or_else(|| PwError::Msg(t!("p_w.acp_unsupported", cp = cp).to_string()))?;
+        .ok_or_else(|| PwError::Msg(t!("p_w.err_acp_unsupported", cp = cp).to_string()))?;
     Ok(enc.new_decoder_without_bom_handling())
 }
 
@@ -206,7 +206,7 @@ fn acp_decode(decoder: &mut Decoder, pending: &mut Vec<u8>, last: bool) -> Resul
             DecoderResult::Malformed(_, _) => {
                 // 失败前丢弃所有数据, 避免内部缓冲区无限膨胀
                 pending.clear();
-                return Err(PwError::Msg(t!("p_w.acp_decode_failed").to_string()));
+                return Err(PwError::Msg(t!("p_w.err_acp_decode_failed").to_string()));
             }
             DecoderResult::OutputFull => {
                 *pending = data[read..].to_vec();

@@ -6,10 +6,11 @@ use tokio::sync::mpsc;
 
 use crate::logd::{BatchIn, LogUnitSender};
 
+use super::super::unit::M;
 use super::{LEVEL_INFO, LogSrc, split_msg};
 
 /// 构造一个可用的 [`LogUnitSender`], 同时返回内部通道接收端 (测试中丢弃).
-fn sender(line_byte: usize) -> (LogUnitSender, mpsc::Receiver<BatchIn>) {
+fn sender(line_byte: usize) -> (LogUnitSender, mpsc::Receiver<M>) {
     let (tx, rx) = mpsc::channel(8);
     let s = LogUnitSender {
         unit: Some("u".to_string()),

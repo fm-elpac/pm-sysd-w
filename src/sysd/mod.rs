@@ -3,7 +3,7 @@
 //! 管理由 pm-sysd-init 启动的进程 (process).
 //! 初版只支持 service 一种 unit 类型.
 //!
-//! 连接收到的请求统一由 [`server::route`] 路由:
+//! 连接收到的请求统一由 `server::route` 路由:
 //! 部分命令 (exit / soft-reboot / sqlite-vacuum / whoami)
 //! 由 route 处理, 其余请求转发给 LogD / UnitD.
 //!
@@ -21,9 +21,6 @@ mod timer_s;
 mod unit_d;
 mod util;
 
-#[cfg(test)]
-mod test_util;
-
 pub use error::SysdError;
 pub use server::{Server, ServerSender, Shutdown};
 pub use unit_d::{UnitD, UnitDM};
@@ -37,3 +34,6 @@ pub const TARGET_DEFAULT: &str = "default.target";
 ///
 /// 退出时的 target.
 pub const TARGET_EXIT: &str = "exit.target";
+
+#[cfg(test)]
+mod test_util;
